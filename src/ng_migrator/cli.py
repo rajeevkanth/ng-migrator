@@ -422,6 +422,12 @@ def copilot_setup(
     editor = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp")}
 
     if global_:
+        # The user profile is per machine, so an absolute uvx path is safe there. It also keeps
+        # the server working when VS Code was started (e.g. from the Dock) with a PATH that does
+        # not include uv's install directory.
+        resolved = shutil.which(launcher.command) if launcher.command == "uvx" else None
+        if resolved:
+            editor = {**editor, "command": resolved}
         profile = (user_dir or vscode_user_dir()).expanduser().resolve()
         agent_path = profile / "prompts" / "ng-migrator.agent.md"
         mcp_targets = [(profile / "mcp.json", "servers", editor)]

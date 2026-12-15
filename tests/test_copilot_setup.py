@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 
 from typer.testing import CliRunner
 
@@ -32,7 +33,8 @@ def test_global_mode_writes_user_profile_only(tmp_path):
     agent = (profile / "prompts/ng-migrator.agent.md").read_text()
     assert "name: ng-migrator" in agent and f"git+{GIT}" in agent
     server = json.loads((profile / "mcp.json").read_text())["servers"]["ng-migrator"]
-    assert server == {"type": "stdio", "command": "uvx", "args": ["--from", f"git+{GIT}", "ng-migrator", "mcp"]}
+    assert server["args"] == ["--from", f"git+{GIT}", "ng-migrator", "mcp"]
+    assert server["command"] == (shutil.which("uvx") or "uvx")
     assert not any(ws.iterdir())
 
 
@@ -63,3 +65,15 @@ def test_merge_plain_json_makes_no_backup(tmp_path):
     path.write_text('{"servers": {}}')
     assert merge_mcp_config(path, "servers", {"command": "uvx"}) is None
     assert merge_mcp_config(tmp_path / "new.json", "servers", {"command": "uvx"}) is None
+
+
+def test_global_uses_absolute_uvx_when_found(tmp_path, monkeypatch):
+    import ng_migrator.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/opt/tools/uvx" if name == "uvx" else None)
+    _setup("--global", "--user-dir", str(tmp_path / "User"))
+    assert json.loads((tmp_path / "User/mcp.json").read_text())["servers"]["ng-migrator"]["command"] == "/opt/tools/uvx"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _setup("--workspace", str(ws))
+    assert json.loads((ws / ".vscode/mcp.json").read_text())["servers"]["ng-migrator"]["command"] == "uvx"

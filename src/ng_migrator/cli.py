@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -24,7 +26,7 @@ from .models import MigrationManifest, UnitStatus
 from . import doctor as doc
 from . import launcher as launch
 from .rulebook import default_rules_path, load_rulebook
-from .scaffolder import Scaffolder
+from .scaffolder import Scaffolder, strip_jsonc
 
 app = typer.Typer(add_completion=False, help="Parallel AngularJS -> Angular 18 migration engine, driven by GitHub Copilot.")
 console = Console()
@@ -341,6 +343,39 @@ Only the coordinator starts subagents; workers never do.
 """
 
 
+def vscode_user_dir() -> Path:
+    """VS Code (stable) user profile directory for this OS."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Code" / "User"
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "Code" / "User"
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "Code" / "User"
+
+
+def merge_mcp_config(path: Path, key: str, entry: dict) -> Path | None:
+    """Add or replace the ng-migrator server in an MCP config, keeping every other server.
+
+    VS Code's mcp.json is JSONC. If the file has comments they cannot survive a JSON
+    rewrite, so the original is copied to <name>.bak first; that path is returned.
+    """
+    raw = path.read_text() if path.exists() else ""
+    clean = strip_jsonc(raw) if raw.strip() else ""
+    data = json.loads(clean) if clean.strip() else {}
+    backup = None
+    if raw.strip() and clean != raw:
+        try:
+            unchanged = json.loads(raw) == data
+        except json.JSONDecodeError:
+            unchanged = False
+        if not unchanged:
+            backup = path.with_name(path.name + ".bak")
+            shutil.copyfile(path, backup)
+    data.setdefault(key, {})["ng-migrator"] = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return backup
+
+
 @app.command("copilot-setup")
 def copilot_setup(
     workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="VS Code workspace to configure"),
@@ -349,11 +384,20 @@ def copilot_setup(
     pin: bool = typer.Option(False, "--pin", help="Pin the git install to the exact commit currently installed"),
     rules: Path | None = typer.Option(None, "--rules", "-r", help="Custom rulebook to reference (default: bundled)"),
     force: bool = typer.Option(False, "--force", help="Overwrite the agent file if it exists"),
+    global_: bool = typer.Option(
+        False, "--global", "-g",
+        help="Install for every workspace: agent and MCP server go into your VS Code user profile",
+    ),
+    user_dir: Path | None = typer.Option(
+        None, "--user-dir",
+        help="VS Code user profile directory for --global (default: Code/User for this OS; use for Insiders or custom profiles)",
+    ),
 ) -> None:
-    """Register the MCP server and the `ng-migrator` custom agent for GitHub Copilot in a workspace.
+    """Register the MCP server and the `ng-migrator` custom agent for GitHub Copilot in a workspace,
+    or with --global in your VS Code user profile (available in every workspace).
 
-    Run it through uvx in the workspace you want to migrate from, e.g.
-    `uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator copilot-setup`;
+    Run it through uvx, e.g.
+    `uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator copilot-setup --global`;
     the generated configs then launch the tool the same way (no local paths)."""
     if source == "auto":
         launcher = launch.git_launcher(git_url) if git_url else launch.detect(pin=pin)
@@ -372,27 +416,37 @@ def copilot_setup(
     else:
         raise typer.BadParameter("--source must be auto, git, pypi or local")
 
-    ws = workspace.resolve()
     rules_arg = f" --rules {rules.resolve().as_posix()}" if rules else ""
     agent = AGENT_MD.format(cmd=launcher.shell(), rules_arg=rules_arg)
     portable = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp"), "tools": ["*"]}
     editor = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp")}
 
-    agent_path = ws / ".github" / "agents" / "ng-migrator.agent.md"
+    if global_:
+        profile = (user_dir or vscode_user_dir()).expanduser().resolve()
+        agent_path = profile / "prompts" / "ng-migrator.agent.md"
+        mcp_targets = [(profile / "mcp.json", "servers", editor)]
+    else:
+        ws = workspace.resolve()
+        agent_path = ws / ".github" / "agents" / "ng-migrator.agent.md"
+        mcp_targets = [(ws / ".mcp.json", "mcpServers", portable), (ws / ".vscode" / "mcp.json", "servers", editor)]
+
     if agent_path.exists() and not force:
         console.print(f"[yellow]exists, skipped (use --force)[/] {agent_path}")
     else:
         agent_path.parent.mkdir(parents=True, exist_ok=True)
         agent_path.write_text(agent)
         console.print(f"wrote    {agent_path}")
-    # MCP configs are merged so other servers the user registered are kept.
-    for path, key, entry in ((ws / ".mcp.json", "mcpServers", portable), (ws / ".vscode" / "mcp.json", "servers", editor)):
-        data = json.loads(path.read_text()) if path.exists() and path.read_text().strip() else {}
-        data.setdefault(key, {})["ng-migrator"] = entry
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2) + "\n")
+    for path, key, entry in mcp_targets:
+        backup = merge_mcp_config(path, key, entry)
         console.print(f"wrote    {path}")
+        if backup:
+            console.print(f"[yellow]{path.name} had comments, which JSON rewriting drops; original saved to {backup}[/]")
     console.print(f"Launch command ({launcher.mode}): [bold]{launcher.shell('mcp')}[/]")
+    if global_:
+        console.print(
+            "Installed for every workspace. Remove any per-folder copies (.github/agents/ng-migrator.agent.md, "
+            ".mcp.json / .vscode/mcp.json entries) to avoid seeing the agent twice."
+        )
     if launcher.mode != "local" and not shutil.which("uvx"):
         console.print("[yellow]uvx not found on PATH; install uv (https://docs.astral.sh/uv/) so Copilot can start the server.[/]")
     console.print("In VS Code: open Copilot Chat, choose the [bold]ng-migrator[/] agent, and trust the MCP server when prompted.")

@@ -67,6 +67,9 @@ python3.12 -m venv .venv
 ```bash
 # NG="uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator"   (or .venv/bin/ng-migrator)
 
+# 0. Check Node.js, npm and access to the package registries
+$NG doctor
+
 # 1. See what you're dealing with (Stage 1 only)
 $NG analyze ../legacy-app --out migration-manifest.json
 
@@ -97,6 +100,7 @@ The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume
 | `--max-repairs` | 3 | Repair attempts per unit before it's stubbed |
 | `--dry-run` / `--dump-prompts DIR` | | Plan only. Optionally write every unit's prompt and the sanitized rulebook to `DIR`. |
 | `--skip-install` / `--skip-vitest` | | Skip npm installs or the Vitest setup |
+| `--skip-checks` | | Skip the Node.js / npm-registry preflight that runs before scaffolding |
 
 ## MCP tools (used by the agent)
 
@@ -111,6 +115,27 @@ The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume
 | `status(target_dir)` | Progress |
 
 The engine enforces planned file paths and exported names, because downstream tiers import them before they exist. It refuses writes outside `src/` and won't let a unit overwrite a file owned by another unit.
+
+## Corporate networks (blocked PyPI or npm)
+
+Many company-managed devices block the public package registries (`files.pythonhosted.org` for Python packages, `registry.npmjs.org` for npm) and provide an internal mirror instead, such as Artifactory, Nexus or Azure Artifacts. On those networks `uvx` fails while installing ng-migrator's dependencies, and `ng new` fails while scaffolding.
+
+Run `ng-migrator doctor` (or `uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator doctor`) to see which registry is blocked. `ng-migrator run` performs the npm part of the same check before it scaffolds. Then point both tools at your organization's mirror:
+
+```bash
+# Python packages: uv reads this file, including when VS Code starts the MCP server
+mkdir -p ~/.config/uv
+cat > ~/.config/uv/uv.toml <<'TOML'
+[[index]]
+url = "https://<your-mirror>/pypi/simple/"
+default = true
+TOML
+
+# npm packages (Angular CLI, ng new, npm install)
+npm config set registry https://<your-mirror>/npm/
+```
+
+Ask your IT or platform team for the mirror URLs. `doctor` treats a mirror that answers through HTTPS inspection (a company certificate) as reachable, because npm and uv use the system's trusted certificates.
 
 ## Library mapping
 

@@ -1,4 +1,4 @@
-"""Typer CLI: `ng-migrator analyze | run | status | build | mcp | copilot-setup`."""
+"""Typer CLI: `ng-migrator analyze | run | status | build | doctor | mcp | copilot-setup`."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import typer
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 from rich.table import Table
@@ -20,6 +21,7 @@ from .analyzer import EVENT_BUS_ID
 from .analyzer import analyze as run_analysis
 from .analyzer import summarize, write_manifest
 from .models import MigrationManifest, UnitStatus
+from . import doctor as doc
 from . import launcher as launch
 from .rulebook import default_rules_path, load_rulebook
 from .scaffolder import Scaffolder
@@ -98,11 +100,19 @@ def run(
     skip_install: bool = typer.Option(False, "--skip-install", help="Skip npm installs (ng new --skip-install, no package-map install)"),
     skip_vitest: bool = typer.Option(False, "--skip-vitest", help="Do not add @analogjs/vitest-angular"),
     reset: bool = typer.Option(False, "--reset", help="Discard previous run state in the target"),
+    skip_checks: bool = typer.Option(False, "--skip-checks", help="Skip the Node/npm-registry preflight before scaffolding"),
 ) -> None:
     """Stages 1-2 and queue setup. Generation and self-healing (stages 3-4) are then driven by the
     `ng-migrator` Copilot agent through the MCP server."""
     if check not in ("ng", "tsc"):
         raise typer.BadParameter("--check must be 'ng' or 'tsc'")
+
+    if not dry_run and not skip_checks:
+        with console.status("Preflight: checking Node.js and the npm registry..."):
+            checks = doc.npm_checks()
+        if not _print_checks(checks, only_failures=True):
+            console.print("[red]Preflight failed[/]: fix the above, or pass --skip-checks. Run `ng-migrator doctor` for details.")
+            raise typer.Exit(1)
 
     with console.status("Stage 1: analyzing legacy source..."):
         m = run_analysis(source_dir)
@@ -225,6 +235,40 @@ def build(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-
 # --------------------------------------------------------------------------- #
 # Copilot integration
 # --------------------------------------------------------------------------- #
+
+
+# --------------------------------------------------------------------------- #
+# doctor
+# --------------------------------------------------------------------------- #
+
+
+def _print_checks(checks: list[doc.Check], *, only_failures: bool = False) -> bool:
+    """Print checks; return False if any required check failed."""
+    shown = [c for c in checks if not (only_failures and c.ok)]
+    if shown:
+        table = Table(show_header=not only_failures)
+        for col in ("Check", "Status", "Detail"):
+            table.add_column(col)
+        for c in shown:
+            status = "[green]ok[/]" if c.ok else ("[red]FAIL[/]" if c.required else "[yellow]warn[/]")
+            table.add_row(escape(c.name), status, escape(c.detail))
+        console.print(table)
+        for c in shown:
+            if not c.ok and c.hint:
+                console.print(f"[bold]{escape(c.name)}[/]: {escape(c.hint)}")
+    return all(c.ok for c in checks if c.required)
+
+
+@app.command()
+def doctor() -> None:
+    """Check Node.js, npm and whether the npm and Python package registries are reachable
+    (corporate networks often block them and require a mirror)."""
+    with console.status("Checking environment..."):
+        checks = doc.all_checks()
+    ok = _print_checks(checks)
+    if not ok:
+        raise typer.Exit(1)
+    console.print("[green]Ready to run ng-migrator.[/]")
 
 
 @app.command()

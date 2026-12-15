@@ -1,0 +1,347 @@
+"""Typer CLI: `ng-migrator analyze | run | status | build | mcp | copilot-setup`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import typer
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
+from rich.table import Table
+
+from .analyzer import EVENT_BUS_ID
+from .analyzer import analyze as run_analysis
+from .analyzer import summarize, write_manifest
+from .models import MigrationManifest, UnitStatus
+from . import launcher as launch
+from .rulebook import default_rules_path, load_rulebook
+from .scaffolder import Scaffolder
+
+app = typer.Typer(add_completion=False, help="Parallel AngularJS -> Angular 18 migration engine, driven by GitHub Copilot.")
+console = Console()
+
+
+
+# --------------------------------------------------------------------------- #
+# analyze
+# --------------------------------------------------------------------------- #
+
+
+def _print_summary(m: MigrationManifest) -> None:
+    kinds = summarize(m)
+    table = Table(title=f"Migration tiers ({m.files_scanned} files scanned)")
+    for col in ("Tier", "Label", "Units", "Waves", "Kinds", "Legacy files"):
+        table.add_column(col)
+    for t in m.tiers:
+        files = {s.file for uid in t.unit_ids for s in m.units[uid].spans}
+        files |= {f for uid in t.unit_ids for f in m.units[uid].template_files}
+        table.add_row(
+            str(t.index), t.label, str(len(t.unit_ids)), str(len(t.waves)),
+            ", ".join(f"{k}={v}" for k, v in sorted(kinds.get(t.index, {}).items())) or "-", str(len(files)),
+        )
+    console.print(table)
+
+    if m.third_party:
+        deps = Table(title="Third-party dependencies")
+        deps.add_column("Dependency")
+        deps.add_column("Version")
+        deps.add_column("Found in")
+        for d in m.third_party:
+            deps.add_row(d.name, d.version or "-", d.source)
+        console.print(deps)
+    if m.events:
+        console.print(f"[bold]$rootScope event contracts[/]: {', '.join(sorted(m.events))}")
+    if m.cycles_broken:
+        console.print(f"[yellow]Circular dependencies broken:[/] {', '.join(' -> '.join(c) for c in m.cycles_broken)}")
+    if m.unpaired_templates:
+        console.print(f"[yellow]Templates not paired with any unit:[/] {', '.join(m.unpaired_templates[:20])}")
+    for w in m.warnings[:20]:
+        console.print(f"[dim]warning: {w}[/]")
+    if len(m.warnings) > 20:
+        console.print(f"[dim]... {len(m.warnings) - 20} more warnings in the manifest[/]")
+
+
+@app.command()
+def analyze(
+    source_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="AngularJS source root"),
+    out: Path = typer.Option(Path("migration-manifest.json"), "--out", "-o", help="Manifest output path"),
+) -> None:
+    """Stage 1 only: parse the legacy app, build the dependency DAG and write the manifest."""
+    m = run_analysis(source_dir)
+    write_manifest(m, out)
+    _print_summary(m)
+    console.print(f"Manifest written to [bold]{out}[/]")
+
+
+# --------------------------------------------------------------------------- #
+# run
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+def run(
+    source_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="AngularJS source root"),
+    target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t", help="Angular 18 workspace to create"),
+    rules: Path | None = typer.Option(None, "--rules", "-r", exists=True, dir_okay=False, help="Rulebook .md (default: the bundled RoninForge rulebook)"),
+    concurrency: int = typer.Option(5, "--concurrency", "-c", min=1, max=32, help="Max tasks leased at once (parallel Copilot subagents)"),
+    check: str = typer.Option("ng", "--check", help="Intermediate tier check: 'ng' (ng build) or 'tsc' (faster; final tier always uses ng build)"),
+    max_repairs: int = typer.Option(3, "--max-repairs", min=0, help="Repair attempts per unit before it is stubbed"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Analyze and plan only: no workspace, no npm"),
+    dump_prompts: Path | None = typer.Option(None, "--dump-prompts", help="With --dry-run: write every unit's prompt here"),
+    skip_install: bool = typer.Option(False, "--skip-install", help="Skip npm installs (ng new --skip-install, no package-map install)"),
+    skip_vitest: bool = typer.Option(False, "--skip-vitest", help="Do not add @analogjs/vitest-angular"),
+    reset: bool = typer.Option(False, "--reset", help="Discard previous run state in the target"),
+) -> None:
+    """Stages 1-2 and queue setup. Generation and self-healing (stages 3-4) are then driven by the
+    `ng-migrator` Copilot agent through the MCP server."""
+    if check not in ("ng", "tsc"):
+        raise typer.BadParameter("--check must be 'ng' or 'tsc'")
+
+    with console.status("Stage 1: analyzing legacy source..."):
+        m = run_analysis(source_dir)
+    _print_summary(m)
+
+    rules = rules or default_rules_path()
+    rb = load_rulebook(rules)
+    console.print(
+        f"Rulebook: {rb.original_lines} lines -> {rb.line_count} after sanitizing "
+        f"(removed {len(rb.removed_sections)} hybrid/big-bang sections)"
+    )
+
+    if dry_run:
+        console.rule("[bold]Dry run: Stage 2 plan")
+        report = Scaffolder(target, dry_run=True, skip_install=skip_install, skip_vitest=skip_vitest, log=console.print).scaffold(m)
+        if report.npm_packages:
+            console.print(f"npm packages from package-map: {', '.join(report.npm_packages)}")
+        if dump_prompts:
+            _dump_prompts(m, rules, dump_prompts, concurrency, check, max_repairs)
+        console.print("[green]Dry run complete. Nothing was written to the target.[/]")
+        return
+
+    console.rule("[bold]Stage 2: scaffolding Angular 18 workspace")
+    scaffolder = Scaffolder(target, skip_install=skip_install, skip_vitest=skip_vitest, log=lambda s: console.print(f"[dim]{s}[/]"))
+    try:
+        report = scaffolder.scaffold(m)
+    except RuntimeError as exc:
+        console.print(f"[red]Scaffolding failed:[/] {exc}")
+        raise typer.Exit(1)
+    for w in report.warnings:
+        console.print(f"[yellow]{w}[/]")
+    for s in report.skipped:
+        console.print(f"[dim]skipped: {s}[/]")
+
+    from .worker import Orchestrator
+
+    orch = Orchestrator.initialize(m, target, rules, concurrency=concurrency, check=check, max_repairs=max_repairs, reset=reset)
+    console.rule("[bold]Ready for Copilot")
+    console.print(
+        Panel.fit(
+            f"Workspace: [bold]{orch.target}[/]\n\n"
+            "1. Make sure the MCP server is registered (see `ng-migrator copilot-setup`).\n"
+            "2. In VS Code Copilot Chat, pick the [bold]ng-migrator[/] agent and say:\n"
+            f"   [italic]Migrate into {orch.target}[/]\n"
+            f"3. Watch progress here: [bold]ng-migrator status --target {target} --watch[/]",
+            title="Stages 3-4 run in Copilot",
+        )
+    )
+
+
+def _dump_prompts(m: MigrationManifest, rules: Path, out_dir: Path, concurrency: int, check: str, max_repairs: int) -> None:
+    from .worker import Orchestrator
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        orch = Orchestrator.initialize(m, Path(tmp), rules, concurrency=concurrency, check=check, max_repairs=max_repairs)
+        (out_dir / "00-rulebook.md").write_text(orch.rulebook(), encoding="utf-8")
+        for t in m.tiers:
+            for w, wave in enumerate(t.waves):
+                for uid in wave:
+                    if uid == EVENT_BUS_ID:  # generated by the engine, not by Copilot
+                        continue
+                    name = f"tier{t.index}-wave{w}-{uid.replace(':', '_').replace('#', '_')}.md"
+                    (out_dir / name).write_text(orch.render_migrate_prompt(m.units[uid]), encoding="utf-8")
+    console.print(f"Prompts written to [bold]{out_dir}[/]")
+
+
+# --------------------------------------------------------------------------- #
+# status / build
+# --------------------------------------------------------------------------- #
+
+
+def _status_renderable(target: Path):
+    from .worker import Orchestrator
+
+    orch = Orchestrator(target)
+    st = orch.status()
+    progress = Progress(TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TextColumn("{task.fields[detail]}"))
+    for t in st["tiers"]:
+        done = sum(v for k, v in t["status"].items() if k in (UnitStatus.GENERATED.value, UnitStatus.PASSED.value, UnitStatus.STUBBED.value))
+        marker = "✔" if t["done"] else ("▶" if t["tier"] == st["current_tier"] and not st["finished"] else " ")
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(t["status"].items()))
+        progress.add_task(f"{marker} Tier {t['tier']}: {t['label']}", total=max(t["units"], 1), completed=done if t["units"] else 1, detail=detail)
+    heal = Table.grid(padding=(0, 2))
+    heal.add_row("In flight", ", ".join(f"{x['unit']} ({x['kind']})" for x in st["in_flight"]) or "-")
+    heal.add_row("Repairs used", ", ".join(f"{k}:{v}" for k, v in sorted(st["repairs_used"].items())) or "-")
+    heal.add_row("Stubbed", ", ".join(st["stubbed"]) or "-")
+    heal.add_row("Last builds", "\n".join(st["build_history"][-4:]) or "-")
+    title = "finished" if st["finished"] else f"tier {st['current_tier']}, wave {st['current_wave']}"
+    return Group(Panel(progress, title=f"ng-migrator: {title}"), Panel(heal, title="Self-healing"))
+
+
+@app.command()
+def status(
+    target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t"),
+    watch: bool = typer.Option(False, "--watch", "-w", help="Refresh every 2 seconds"),
+) -> None:
+    """Show per-tier progress, in-flight Copilot tasks and self-healing state."""
+    if not watch:
+        console.print(_status_renderable(target))
+        return
+    with Live(_status_renderable(target), console=console, refresh_per_second=1) as live:
+        try:
+            while True:
+                time.sleep(2)
+                live.update(_status_renderable(target))
+        except KeyboardInterrupt:
+            pass
+
+
+@app.command()
+def build(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t")) -> None:
+    """Run the current tier's build check from the terminal (same as the MCP run_build tool)."""
+    from .worker import Orchestrator
+
+    result = asyncio.run(Orchestrator(target).build())
+    console.print_json(json.dumps(result))
+
+
+# --------------------------------------------------------------------------- #
+# Copilot integration
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+def mcp() -> None:
+    """Start the MCP server on stdio (VS Code / Copilot launches this)."""
+    from .mcp_server import main
+
+    main()
+
+
+AGENT_MD = """\
+---
+name: ng-migrator
+description: Migrate an AngularJS 1.x codebase into a new standalone Angular 18 app with the ng-migrator engine (tiered work queue, Copilot writes each unit, self-healing ng build loop).
+argument-hint: "Migrate <legacy source dir> into <target dir>"
+tools: ['ng-migrator/*', 'read', 'search', 'execute', 'agent', 'todo']
+---
+
+You are the coordinator of an AngularJS 1.x -> Angular 18 greenfield migration. The `ng-migrator`
+MCP server plans the work (dependency tiers and waves), writes every file and runs the compiler.
+You write the Angular 18 code, one unit per task, and you never edit files in the target
+workspace yourself.
+
+## 1. Set up (once)
+- You need the legacy source directory and the target directory. Ask the user if they did not say.
+- If `<target>/.ng-migrator/state.json` does not exist, run this in the terminal (it scaffolds the
+  Angular 18 workspace with `ng new` and installs packages, which takes a few minutes):
+  `{cmd} run <source> --target <target>{rules_arg}`
+- Call `get_rulebook(target_dir)` once. It is the binding coding standard for every unit.
+
+## 2. Work loop
+Call `next_task(target_dir)` and act on `kind`:
+- `migrate` / `repair`: follow `instructions` exactly (planned file path, exported name, selector,
+  dependency import paths). Then call `submit_artifact` with `target_dir`, `unit_id`, `lease_token`,
+  `ts_code`, `public_interface_summary`, and `html_code` / `scss_code` / `spec_code` when relevant.
+  If it returns `ok: false`, fix the problem and submit again with the same lease. If you truly
+  cannot do the unit, call `release_task` with a reason.
+- `build`: call `run_build(target_dir)`. Then tell the user in one line: tier, pass/fail, repairs
+  queued, units stubbed.
+- `wait`: other workers hold leases. If you started subagents, wait for them. Otherwise call
+  `next_task` again.
+- `done`: call `status(target_dir)`, summarize the result, and point to `MANUAL_REVIEW.md` if any
+  units were stubbed.
+
+## 3. Parallelism
+Units in one wave are independent. If you can run subagents, start up to the configured concurrency
+(default 5) in parallel when a wave has several units. Give each one this task: "You are an
+ng-migrator worker for target_dir=<target>. Call get_rulebook once, then repeatedly call next_task.
+For migrate/repair tasks, write the code and call submit_artifact. Stop and report when next_task
+returns wait, build or done." You (the coordinator) handle `build` and `done`.
+
+## Rules
+- Output native standalone Angular 18 only: signals, `inject()`, `input()`/`output()`,
+  `@if`/`@for`, OnPush, functional interceptors and guards. No NgModules, no ngUpgrade or hybrid code.
+- Keep the exported symbol names and paths the task gives you; other units import them.
+- `public_interface_summary` must be declaration-only TypeScript (no bodies), because dependent
+  units see only this summary.
+- Never edit `<target>/.ng-migrator/` or write files in the target with your own edit tools.
+"""
+
+
+@app.command("copilot-setup")
+def copilot_setup(
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="VS Code workspace to configure"),
+    source: str = typer.Option("auto", "--source", help="How Copilot launches the tool: auto | git | pypi | local"),
+    git_url: str | None = typer.Option(None, "--git-url", help="Repository URL for --source git (default: detected)"),
+    pin: bool = typer.Option(False, "--pin", help="Pin the git install to the exact commit currently installed"),
+    rules: Path | None = typer.Option(None, "--rules", "-r", help="Custom rulebook to reference (default: bundled)"),
+    force: bool = typer.Option(False, "--force", help="Overwrite the agent file if it exists"),
+) -> None:
+    """Register the MCP server and the `ng-migrator` custom agent for GitHub Copilot in a workspace.
+
+    Run it through uvx in the workspace you want to migrate from, e.g.
+    `uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator copilot-setup`;
+    the generated configs then launch the tool the same way (no local paths)."""
+    if source == "auto":
+        launcher = launch.git_launcher(git_url) if git_url else launch.detect(pin=pin)
+    elif source == "git":
+        detected = launch.detect(pin=pin)
+        if git_url:
+            launcher = launch.git_launcher(git_url)
+        elif detected.mode == "git":
+            launcher = detected
+        else:
+            raise typer.BadParameter("--source git needs --git-url (this copy was not installed from git)")
+    elif source == "pypi":
+        launcher = launch.pypi_launcher()
+    elif source == "local":
+        launcher = launch.local_launcher()
+    else:
+        raise typer.BadParameter("--source must be auto, git, pypi or local")
+
+    ws = workspace.resolve()
+    rules_arg = f" --rules {rules.resolve().as_posix()}" if rules else ""
+    agent = AGENT_MD.format(cmd=launcher.shell(), rules_arg=rules_arg)
+    portable = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp"), "tools": ["*"]}
+    editor = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp")}
+
+    agent_path = ws / ".github" / "agents" / "ng-migrator.agent.md"
+    if agent_path.exists() and not force:
+        console.print(f"[yellow]exists, skipped (use --force)[/] {agent_path}")
+    else:
+        agent_path.parent.mkdir(parents=True, exist_ok=True)
+        agent_path.write_text(agent)
+        console.print(f"wrote    {agent_path}")
+    # MCP configs are merged so other servers the user registered are kept.
+    for path, key, entry in ((ws / ".mcp.json", "mcpServers", portable), (ws / ".vscode" / "mcp.json", "servers", editor)):
+        data = json.loads(path.read_text()) if path.exists() and path.read_text().strip() else {}
+        data.setdefault(key, {})["ng-migrator"] = entry
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n")
+        console.print(f"wrote    {path}")
+    console.print(f"Launch command ({launcher.mode}): [bold]{launcher.shell('mcp')}[/]")
+    if launcher.mode != "local" and not shutil.which("uvx"):
+        console.print("[yellow]uvx not found on PATH; install uv (https://docs.astral.sh/uv/) so Copilot can start the server.[/]")
+    console.print("In VS Code: open Copilot Chat, choose the [bold]ng-migrator[/] agent, and trust the MCP server when prompted.")
+
+
+if __name__ == "__main__":
+    app()

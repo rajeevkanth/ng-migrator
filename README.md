@@ -1,0 +1,130 @@
+# ng-migrator
+
+`ng-migrator` rewrites an AngularJS 1.x codebase as a new, standalone **Angular 18** app. It doesn't use ngUpgrade or a hybrid bootstrap.
+
+GitHub Copilot does the code generation. `ng-migrator` handles everything that must be deterministic:
+
+| Stage | Who | What |
+|---|---|---|
+| 1. Analyze | engine | tree-sitter parses every `.js`/`.ts` file. It extracts modules, registrations, DI tokens, templates, routes and `$rootScope` events, then sorts units into **tiers** (0–4) and **waves** (independent units within a tier). |
+| 2. Scaffold | engine | Runs `ng new` (Angular CLI 18, standalone, SCSS, routing, no SSR), applies strict TypeScript, adds Vitest, and installs replacement libraries from `package-map.json`. |
+| 3. Generate | **Copilot** + engine | The MCP server leases one unit at a time. Each task carries the unit's legacy source and templates, plus the declaration-only interfaces of the units it injects. Copilot writes the Angular 18 code and calls `submit_artifact`, and the engine writes the files. |
+| 4. Self-heal | engine + **Copilot** | At the end of each tier the engine runs `ng build` (or `tsc --noEmit`), maps `TSxxxx`/`NGxxxx` errors back to units, and queues repair tasks. After 3 failed repairs, a unit is replaced with a compiling `TODO` stub and logged in `MANUAL_REVIEW.md`. |
+
+Tiers:
+
+| Tier | Contents |
+|---|---|
+| 0 | Constants, values, pure utilities, and the generated `EventBusService` (typed replacement for `$rootScope` events) |
+| 1 | Leaf services (only AngularJS built-ins or tier 0) |
+| 2 | Composite services (inject other services; circular dependencies are broken and flagged) |
+| 3 | Controllers, components, directives and filters, paired with their `.html` templates |
+| 4 | Routing (`$routeProvider` / `$stateProvider`) and the app root |
+
+The coding standard is `rules/angularjs-to-angular-18.instructions.md`, sanitized at load time. The sanitizer removes the sections that recommend ngUpgrade or a hybrid path, or forbid a big-bang rewrite (Mode C rules C-001 and C-003 to C-007, "Migration paths", "Decision tree", "Common ngUpgrade gotchas"). It then appends a greenfield override.
+
+## Requirements
+
+- [uv](https://docs.astral.sh/uv/), which provides `uvx`. uv also downloads Python 3.11+ if it's missing.
+- Node.js 18.19 or later and npm (for the Angular 18 CLI)
+- VS Code with GitHub Copilot (agent mode, with MCP servers enabled)
+
+## Quick start (no clone, no virtualenv)
+
+In the VS Code workspace you'll migrate from, run:
+
+```bash
+uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator copilot-setup
+```
+
+That writes three files into the workspace:
+
+- `.github/agents/ng-migrator.agent.md`: the Copilot custom agent
+- `.mcp.json`: the MCP server entry, in the current Copilot format
+- `.vscode/mcp.json`: the same entry, in VS Code's older editor-managed format
+
+`copilot-setup` detects how it was launched. Because it was run from a Git URL, the files it writes start the server the same way, with `uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator mcp`. They contain no machine-specific paths, so the files can be committed and shared. The rulebook is bundled in the package, so `--rules` is optional.
+
+| Option | Effect |
+|---|---|
+| `--pin` | Pin to the exact commit you ran (reproducible; update by re-running with `--pin`) |
+| `--source git --git-url URL` | Point at a specific repository or fork |
+| `--source pypi` | Use `uvx ng-migrator`, once the package is published to PyPI |
+| `--source local` | Use this machine's installed executable (development) |
+
+Without `--pin`, `uvx` caches the first version it downloads. Run `uvx --refresh --from git+… ng-migrator --help` to pick up new commits.
+
+## Developing ng-migrator
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/ng-migrator copilot-setup        # editable install -> configs use .venv/bin/ng-migrator
+```
+
+## First migration run
+
+```bash
+# NG="uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator"   (or .venv/bin/ng-migrator)
+
+# 1. See what you're dealing with (Stage 1 only)
+$NG analyze ../legacy-app --out migration-manifest.json
+
+# 2. Optional: preview the plan and every prompt without touching anything
+$NG run ../legacy-app --target ../modern-angular-app --dry-run --dump-prompts ./prompts
+
+# 3. Scaffold the Angular 18 workspace and initialize the work queue (takes a few minutes: ng new + npm install)
+$NG run ../legacy-app --target ../modern-angular-app --concurrency 5
+
+# 4. Generate: in VS Code Copilot Chat, select the "ng-migrator" agent and say:
+#      Migrate ../legacy-app into ../modern-angular-app
+#    Trust the ng-migrator MCP server when VS Code asks.
+
+# 5. Watch progress in a terminal
+$NG status --target ../modern-angular-app --watch
+```
+
+The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume at any time: ask the agent to continue. To start over, run `ng-migrator run ... --reset`.
+
+### `run` options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--target` | `modern-angular-app` | Angular workspace to create (or reuse, if `angular.json` exists) |
+| `--rules` | bundled rulebook | Rulebook to sanitize and serve to Copilot |
+| `--concurrency` | 5 | Maximum leased tasks at once, which caps the number of Copilot subagents working in parallel |
+| `--check` | `ng` | Per-tier check: `ng` (full `ng build`) or `tsc` (faster `tsc --noEmit`). The last tier always uses `ng build`. |
+| `--max-repairs` | 3 | Repair attempts per unit before it's stubbed |
+| `--dry-run` / `--dump-prompts DIR` | | Plan only. Optionally write every unit's prompt and the sanitized rulebook to `DIR`. |
+| `--skip-install` / `--skip-vitest` | | Skip npm installs or the Vitest setup |
+
+## MCP tools (used by the agent)
+
+| Tool | Purpose |
+|---|---|
+| `analyze(source_dir)` | Stage 1 summary |
+| `get_rulebook(target_dir)` | Sanitized rulebook, loaded once per conversation |
+| `next_task(target_dir)` | Returns `migrate`, `repair`, `build`, `wait` or `done` |
+| `submit_artifact(...)` | Code for a leased unit: `ts_code`, `html_code`, `scss_code`, `spec_code`, `public_interface_summary`, `additional_files` |
+| `release_task(...)` | Hand a lease back |
+| `run_build(target_dir)` | Tier build, error mapping, repair queueing and stubs |
+| `status(target_dir)` | Progress |
+
+The engine enforces planned file paths and exported names, because downstream tiers import them before they exist. It refuses writes outside `src/` and won't let a unit overwrite a file owned by another unit.
+
+## Library mapping
+
+`<target>/package-map.json` is created from defaults on the first run and is yours to edit. The defaults include `angular-ui-bootstrap` → `@ng-bootstrap/ng-bootstrap@^17`, `moment` → `date-fns`, `angular-translate` → `@ngx-translate/core`, and `ui-router`/`ngRoute` → `@angular/router`. The replacements are installed with npm, and each prompt names them so that the generated code imports the right packages.
+
+## Limitations
+
+- `.ts` sources are parsed with the JavaScript grammar. Registrations are still found, but typed syntax can confuse DI extraction.
+- `EventBusService` payloads start as `unknown`. Tighten `AppEvents` in `src/app/core/event-bus.service.ts` once the consumers have been migrated.
+- Directives that compile HTML at runtime, `ng-include` chains and dynamic `templateUrl` functions are flagged in warnings and need a human.
+- Throughput depends on how many subagents Copilot runs in parallel. Without subagents, units are processed one at a time, still in tier and wave order.
+
+## Development
+
+```bash
+.venv/bin/pytest -q
+```

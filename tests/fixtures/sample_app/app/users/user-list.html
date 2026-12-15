@@ -1,0 +1,4 @@
+<div class="user-list">
+  <user-card ng-repeat="u in vm.users" user="u" ng-click="vm.select(u)"></user-card>
+  <p ng-if="vm.active">Active: {{ vm.active.name | capitalize }}</p>
+</div>

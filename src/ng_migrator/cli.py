@@ -292,6 +292,16 @@ MCP server plans the work (dependency tiers and waves), writes every file and ru
 You write the Angular 18 code, one unit per task, and you never edit files in the target
 workspace yourself.
 
+## 0. Before anything else
+- Check that the `ng-migrator` MCP tools (`next_task`, `submit_artifact`, `run_build`, ...) are
+  available. If they are not, STOP: tell the user the ng-migrator MCP server is not running and to
+  check "MCP: List Servers" -> ng-migrator -> Show Output. A common cause is `uvx` not being on VS
+  Code's PATH; after installing uv, quit VS Code completely and reopen it. Do not start subagents
+  and do not try to migrate any other way.
+- If your task says you are an "ng-migrator worker", you are a worker, not the coordinator: skip
+  sections 1 and 3, never start subagents, and only run the work loop for `migrate` / `repair`
+  tasks. Stop and report when `next_task` returns `wait`, `build` or `done`.
+
 ## 1. Set up (once)
 - You need the legacy source directory and the target directory. Ask the user if they did not say.
 - If `<target>/.ng-migrator/state.json` does not exist, run this in the terminal (it scaffolds the
@@ -317,8 +327,9 @@ Call `next_task(target_dir)` and act on `kind`:
 Units in one wave are independent. If you can run subagents, start up to the configured concurrency
 (default 5) in parallel when a wave has several units. Give each one this task: "You are an
 ng-migrator worker for target_dir=<target>. Call get_rulebook once, then repeatedly call next_task.
-For migrate/repair tasks, write the code and call submit_artifact. Stop and report when next_task
-returns wait, build or done." You (the coordinator) handle `build` and `done`.
+For migrate/repair tasks, write the code and call submit_artifact. Do not start subagents. Stop and
+report when next_task returns wait, build or done." You (the coordinator) handle `build` and `done`.
+Only the coordinator starts subagents; workers never do.
 
 ## Rules
 - Output native standalone Angular 18 only: signals, `inject()`, `input()`/`output()`,

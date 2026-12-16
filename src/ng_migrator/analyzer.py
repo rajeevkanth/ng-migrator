@@ -800,6 +800,16 @@ class Analyzer:
         include-with-scope="x.html") are part of the including unit's view, so they join its templates.
         A partial that is already another unit's template stays with that unit."""
         m = self.manifest
+        # Directives that only load the HTML file their attribute names (templateUrl: (el, attrs) =>
+        # attrs.x) have no Angular equivalent; their static call sites are inlined below instead.
+        loader = re.compile(r"templateUrl\s*:\s*function\s*\([^)]*\)\s*\{\s*return\s+[\w$]+\.[\w$]+\s*;?\s*\}")
+        for u in m.units.values():
+            if u.kind == UnitKind.DIRECTIVE and not u.template_files:
+                src = "\n".join(self._files[sp.file].src[sp.start_byte : sp.end_byte].decode("utf-8", "replace")
+                                for sp in u.spans if sp.file in self._files)
+                if loader.search(src):
+                    u.inlined = (f"`{kebab(u.name)}=\"file.html\"` loads a template chosen at runtime; the engine inlines "
+                                 "every static use into the template that contains it, so no Angular code is needed")
         attr = re.compile(r"""=\s*["']\s*'?\s*([\w./-]+\.html)\s*'?\s*["']""")
         dynamic = re.compile(r"""ng-include\s*=\s*["'](?!\s*')([^"']+)["']""")
         owned = {t: u.id for u in sorted(m.units.values(), key=lambda u: u.id) for t in u.template_files}
@@ -897,6 +907,8 @@ class Analyzer:
         controllers = set(re.findall(r"""ng-controller\s*=\s*["']\s*([A-Za-z_$][\w$]*)""", html)) if unit.kind == UnitKind.PAGE else set()
         for other in sorted(self.manifest.units.values(), key=lambda x: x.id):
             if other.id == unit.id:
+                continue
+            if other.inlined:
                 continue
             if other.kind == UnitKind.CONTROLLER and other.name in controllers:
                 used.append(other.id)

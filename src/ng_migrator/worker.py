@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
-from .analyzer import EVENT_BUS_ID, load_manifest, render_unit_source, write_manifest
+from .analyzer import EVENT_BUS_ID, kebab, load_manifest, render_unit_source, write_manifest
 from .smoke import RouteResult, SourceMaps, dist_dir, run_smoke
 from .compiler_loop import (
     append_manual_review,
@@ -106,6 +106,8 @@ KIND_GUIDE = {
     UnitKind.APP_ROOT: "AppComponent (selector app-root) with the shell layout from index.html and <router-outlet />. Put run/config block logic in services, APP_INITIALIZER or app.config.ts (you may replace src/app/app.config.ts via additional_files).",
 }
 
+
+MAX_RELEASES = 3  # a task given back this many times is stubbed instead of reissued
 
 TRACK_NULLISH_RE = re.compile(r"@for\s*\([^;)]*;\s*track\s+[^;){]*(?:\?\?|\?\.)[^;){]*")
 
@@ -371,6 +373,12 @@ class Orchestrator:
                 if uid == EVENT_BUS_ID:
                     self._generate_event_bus()
                     continue
+                if self.manifest.units[uid].inlined:
+                    r = self.state.results[uid]
+                    r.status, r.written_files = UnitStatus.PASSED, []
+                    r.last_errors = [f"handled by the engine: {self.manifest.units[uid].inlined}"]
+                    self.save()
+                    continue
                 if in_flight >= self.state.concurrency:
                     return WorkTask(kind=TaskKind.WAIT, tier=tier.index, wave=w, message="Concurrency limit reached.")
                 token = self._lease(uid, "migrate")
@@ -413,10 +421,17 @@ class Orchestrator:
                 return f"No active lease {lease_token} on {unit_id}."
             r.status = UnitStatus.NEEDS_REPAIR if r.lease_kind == "repair" else UnitStatus.PENDING
             r.lease_token = r.lease_kind = r.leased_at = None
+            r.releases += 1
             if reason:
                 r.last_errors = (r.last_errors + [f"released: {reason}"])[-20:]
+            if r.releases >= MAX_RELEASES:
+                # Giving the same task back again and again must not block the queue: stub it and move on.
+                self._stub(unit_id, note=f"released {r.releases} time(s) without a submission")
+                self.save()
+                return (f"Released {unit_id} {r.releases} times: replaced with a compiling stub and logged to "
+                        "MANUAL_REVIEW.md. Continue with next_task.")
             self.save()
-            return f"Released {unit_id}."
+            return f"Released {unit_id} ({r.releases}/{MAX_RELEASES} before it is stubbed)."
 
     # ------------------------------------------------------------------ #
     # Prompts (context minimization)
@@ -448,6 +463,14 @@ class Orchestrator:
                 out.append(f"### {rel}\n```html\n{path.read_text(encoding='utf-8', errors='replace').strip()}\n```")
         if unit.inline_template:
             out.append(f"### inline template\n```html\n{unit.inline_template.strip()}\n```")
+        if len(unit.template_files) > 1:
+            loaders = [u for u in self.manifest.units.values() if u.inlined]
+            names = ", ".join(f"`{kebab(u.name)}`" for u in loaders)
+            out.append(
+                "Templates after the first are partials that the legacy markup pulls in at runtime (`ng-include`"
+                + (f", {names}" if names else "") + "). Angular has no runtime template loading: paste each "
+                "partial's markup (migrated) where it is included, or make a child component only if it repeats."
+            )
         return out
 
     def _target_section(self, unit: MigrationUnit) -> str:
@@ -833,7 +856,7 @@ class Orchestrator:
                 "repair": repair, "stubbed": stubbed, "unowned_errors": unowned_text[:20],
             }
 
-    def _stub(self, uid: str) -> None:
+    def _stub(self, uid: str, note: str | None = None) -> None:
         unit = self.manifest.units[uid]
         r = self.state.results[uid]
         broken_dir = self.dir / "broken" / _safe_id(uid)
@@ -862,7 +885,7 @@ class Orchestrator:
         self._write(spec, render_stub_spec(unit))
         legacy = sorted({s.file for s in unit.spans} | set(unit.template_files))
         append_manual_review(self.target, unit, r.last_errors, preserved, legacy,
-                             note=f"{r.repair_attempts} repair attempt(s) exhausted")
+                             note=note or f"{r.repair_attempts} repair attempt(s) exhausted")
         r.status = UnitStatus.STUBBED
         r.written_files = sorted(set(keep) | {spec})
         if not r.public_interface_summary or unit.kind in (UnitKind.SERVICE, UnitKind.FACTORY, UnitKind.PROVIDER):

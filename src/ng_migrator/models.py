@@ -94,6 +94,8 @@ class MigrationUnit(BaseModel):
     class_name: str = ""
     target_ts_path: str = ""  # relative to the Angular workspace root
     selector: str | None = None
+    # Set when the engine handles the unit itself and Copilot gets no task, with the reason.
+    inlined: str | None = None
 
 
 class Tier(BaseModel):
@@ -199,6 +201,7 @@ class UnitResult(BaseModel):
     written_files: list[str] = Field(default_factory=list)
     public_interface_summary: str = ""
     repair_attempts: int = 0
+    releases: int = 0  # times an agent gave the task back without submitting
     last_errors: list[str] = Field(default_factory=list)
     lease_token: str | None = None
     lease_kind: str | None = None  # "migrate" | "repair"

@@ -335,3 +335,72 @@ def test_start_migration_reports_failure(tmp_path, monkeypatch):
         assert report["state"] == "failed" and "Node.js: v16.0.0" in report["error"]
 
     asyncio.run(go())
+
+
+def _include_app(root: Path) -> Path:
+    (root / "app" / "w").mkdir(parents=True)
+    (root / "app" / "app.js").write_text("""
+angular.module('demo', ['ui.router'])
+  .config(['$stateProvider', function ($stateProvider) {
+    $stateProvider.state('icons', { url: '/icons', templateUrl: 'app/icons.html' });
+  }])
+  .directive('includeWithScope', function () {
+    return { restrict: 'AE', templateUrl: function (ele, attrs) { return attrs.includeWithScope; } };
+  })
+  .directive('badge', function () { return { restrict: 'E', template: '<b>badge</b>' }; });
+""")
+    (root / "app" / "icons.html").write_text('<div include-with-scope="app/w/kameleon.html"></div>\n')
+    (root / "app" / "w" / "kameleon.html").write_text("<badge></badge><i>k</i>\n")
+    return root
+
+
+def test_include_loader_directive_is_engine_handled(tmp_path):
+    m = analyze(_include_app(tmp_path / "src"))
+    loader = m.units["directive:includeWithScope"]
+    assert loader.inlined and "include-with-scope" in loader.inlined
+    page = m.units["page:iconsPage"]
+    assert page.template_files == ["app/icons.html", "app/w/kameleon.html"]
+    assert "directive:includeWithScope" not in page.internal_deps
+    assert "directive:badge" in page.internal_deps  # used inside the inlined partial
+
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(m, target, RULES)
+
+    async def go():
+        leased = []
+        while True:
+            task = await orch.next_task()
+            if task.kind != TaskKind.MIGRATE:
+                break
+            leased.append(task.unit_id)
+            if task.unit_id == "page:iconsPage":
+                assert "paste each partial's markup" in task.instructions and "`include-with-scope`" in task.instructions
+            await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+        assert "directive:includeWithScope" not in leased
+        assert orch.state.results["directive:includeWithScope"].status == UnitStatus.PASSED
+
+    asyncio.run(go())
+
+
+def test_repeatedly_released_task_is_stubbed(tmp_path):
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(_app(tmp_path / "src")), target, RULES)
+
+    async def go():
+        uid = None
+        for i in range(3):
+            task = await orch.next_task()
+            assert task.kind == TaskKind.MIGRATE
+            uid = uid or task.unit_id
+            assert task.unit_id == uid  # the same task comes back after a release
+            msg = await orch.release(uid, task.lease_token, "cannot do this")
+        assert "replaced with a compiling stub" in msg
+        assert orch.state.results[uid].status == UnitStatus.STUBBED
+        assert uid in (target / "MANUAL_REVIEW.md").read_text()
+        assert (await orch.next_task()).unit_id != uid  # the queue moves on
+
+    asyncio.run(go())

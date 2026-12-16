@@ -359,7 +359,8 @@ Call `next_task(target_dir)` and act on `kind`:
   dependency import paths). Then call `submit_artifact` with `target_dir`, `unit_id`, `lease_token`,
   `ts_code`, `public_interface_summary`, and `html_code` / `scss_code` / `spec_code` when relevant.
   If it returns `ok: false`, fix the problem and submit again with the same lease. If you truly
-  cannot do the unit, call `release_task` with a reason.
+  cannot do the unit, call `release_task` with a reason; a task released 3 times is replaced with a
+  compiling stub and listed in MANUAL_REVIEW.md, so prefer submitting your best faithful attempt.
 - `build`: call `run_build(target_dir)`. Then tell the user in one line: tier, pass/fail, repairs
   queued, units stubbed. After the last tier, `run_build` also loads every route of the app in
   headless Chrome (`runtime_check` in the result); console errors, empty pages and routes that do not

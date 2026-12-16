@@ -751,8 +751,29 @@ class Analyzer:
         routing = m.units.get(ROUTING_ID)
         if routing is None:
             return
+        # A controller rendered by several routes with different templates: an Angular component has one
+        # template, so the first route keeps the controller and each other template becomes a page that
+        # carries the controller's code as context.
+        first_template: dict[str, str] = {}
         for route in routing.routes:
-            if not route.template_file or route.controller or route.component:
+            if not (route.controller and route.template_file):
+                continue
+            ctrls = self._units_named(route.controller, {UnitKind.CONTROLLER})
+            if len(ctrls) != 1:
+                continue
+            ctrl = ctrls[0]
+            seen = first_template.setdefault(ctrl.id, route.template_file)
+            if seen == route.template_file:
+                continue
+            if route.template_file in ctrl.template_files:
+                ctrl.template_files.remove(route.template_file)
+            unit = self._new_page(routing, route)
+            unit.spans = list(ctrl.spans)
+            unit.di_tokens = list(ctrl.di_tokens)
+            route.page_unit = unit.id
+
+        for route in routing.routes:
+            if not route.template_file or route.controller or route.component or route.page_unit:
                 continue
             owners = [u for u in m.units.values() if route.template_file in u.template_files and u.kind != UnitKind.PAGE]
             if len(owners) == 1 and owners[0].kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
@@ -762,14 +783,17 @@ class Analyzer:
             if existing:
                 route.page_unit = existing[0].id
                 continue
-            label = route.state_name or re.sub(r"/:[^/]+", "", route.path or "").strip("/") or "home"
-            name = camel(re.sub(r"[^A-Za-z0-9]+", " ", label)) + "Page"
-            unit = MigrationUnit(
-                id=self._new_id(UnitKind.PAGE, name), name=name, kind=UnitKind.PAGE,
-                module=routing.module, source_file=route.template_file, template_files=[route.template_file],
-            )
-            m.units[unit.id] = unit
-            route.page_unit = unit.id
+            route.page_unit = self._new_page(routing, route).id
+
+    def _new_page(self, routing: MigrationUnit, route) -> MigrationUnit:
+        label = route.state_name or re.sub(r"/:[^/]+", "", route.path or "").strip("/") or "home"
+        name = camel(re.sub(r"[^A-Za-z0-9]+", " ", label)) + "Page"
+        unit = MigrationUnit(
+            id=self._new_id(UnitKind.PAGE, name), name=name, kind=UnitKind.PAGE,
+            module=routing.module, source_file=route.template_file, template_files=[route.template_file],
+        )
+        self.manifest.units[unit.id] = unit
+        return unit
 
     def _follow_includes(self) -> None:
         """Partials pulled in by ng-include="'x.html'" (or any attribute naming a project .html file, such as

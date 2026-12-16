@@ -264,3 +264,26 @@ def test_run_smoke_in_headless_chrome(tmp_path):
     assert home.rendered and not home.empty and any("boom on home" in e for e in home.errors)
     assert users.rendered and users.empty and not users.errors
     assert note == "runtime check: 0/2 route(s) clean"
+
+
+def test_controller_shared_by_two_route_templates(tmp_path):
+    root = tmp_path / "src"
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "app.js").write_text("""
+angular.module('demo', ['ui.router'])
+  .config(['$stateProvider', function ($stateProvider) {
+    $stateProvider
+      .state('alerts', { url: '/alerts', templateUrl: 'app/alerts.html', controller: 'AlertsCtrl' })
+      .state('panels', { url: '/panels', templateUrl: 'app/panels.html', controller: 'AlertsCtrl' });
+  }])
+  .controller('AlertsCtrl', ['$scope', function ($scope) { $scope.n = 1; }]);
+""")
+    (root / "app" / "alerts.html").write_text("<p>{{n}} alerts</p>\n")
+    (root / "app" / "panels.html").write_text("<section>panels {{n}}</section>\n")
+    m = analyze(root)
+    assert m.units["controller:AlertsCtrl"].template_files == ["app/alerts.html"]
+    page = m.units["page:panelsPage"]
+    assert page.template_files == ["app/panels.html"] and page.spans  # carries the controller's code
+    routes = {r.state_name: r for r in m.units["routing:AppRoutes"].routes}
+    assert routes["panels"].page_unit == page.id and routes["alerts"].page_unit is None
+    assert {c.path: c.unit_id for c in route_checks(m)} == {"/alerts": "controller:AlertsCtrl", "/panels": page.id}

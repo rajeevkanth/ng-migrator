@@ -536,7 +536,7 @@ class Orchestrator:
             target = self.manifest.units.get(r.page_unit) if r.page_unit else None
             for name in (r.controller, r.component):
                 for u in self.manifest.units.values():
-                    if name and u.name == name and u.kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
+                    if target is None and name and u.name == name and u.kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
                         target = u
             renders = r.redirect_to and f"redirect -> {r.redirect_to}" or r.template_file or "-"
             comp = target.class_name if target else "-"

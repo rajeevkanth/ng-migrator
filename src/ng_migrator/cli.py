@@ -139,35 +139,31 @@ def run(
         return
 
     console.rule("[bold]Stage 2: scaffolding Angular 18 workspace")
-    if reset:
-        (target / ".ng-migrator" / "state.json").unlink(missing_ok=True)
-    scaffolder = Scaffolder(target, skip_install=skip_install, skip_vitest=skip_vitest, log=lambda s: console.print(f"[dim]{s}[/]"))
+    from .setup_run import SetupError, prepare
+
     try:
-        report = scaffolder.scaffold(m)
-    except RuntimeError as exc:
-        console.print(f"[red]Scaffolding failed:[/] {exc}")
+        prepared = prepare(
+            source_dir, target, rules=rules, concurrency=concurrency, check=check, max_repairs=max_repairs,
+            skip_install=skip_install, skip_vitest=skip_vitest, skip_checks=True, reset=reset,
+            runtime_check=not no_runtime_check, log=lambda s: console.print(f"[dim]{escape(s)}[/]"), manifest=m,
+        )
+    except SetupError as exc:
+        console.print(f"[red]{escape(str(exc))}[/]")
         raise typer.Exit(1)
-    for w in report.warnings:
-        console.print(f"[yellow]{w}[/]")
-    for s in report.skipped:
-        console.print(f"[dim]skipped: {s}[/]")
+    for w in prepared.report.warnings:
+        console.print(f"[yellow]{escape(w)}[/]")
+    for s in prepared.report.skipped:
+        console.print(f"[dim]skipped: {escape(s)}[/]")
+    if prepared.resumed:
+        console.print(f"[yellow]{escape(prepared.resumed)}[/]")
 
-    from .worker import Orchestrator
-
-    orch = Orchestrator.initialize(
-        m, target, rules, concurrency=concurrency, check=check, max_repairs=max_repairs, reset=reset,
-        runtime_check=not no_runtime_check,
-    )
-    resumed = [h for h in orch.state.build_history if h.startswith("resume:")]
-    if resumed and resumed[-1] == orch.state.build_history[-1]:
-        console.print(f"[yellow]{resumed[-1]}[/]")
     console.rule("[bold]Ready for Copilot")
     console.print(
         Panel.fit(
-            f"Workspace: [bold]{orch.target}[/]\n\n"
+            f"Workspace: [bold]{prepared.target}[/]\n\n"
             "1. Make sure the MCP server is registered (see `ng-migrator copilot-setup`).\n"
             "2. In VS Code Copilot Chat, pick the [bold]ng-migrator[/] agent and say:\n"
-            f"   [italic]Migrate into {orch.target}[/]\n"
+            f"   [italic]Migrate {source_dir} into {prepared.target}[/]\n"
             f"3. Watch progress here: [bold]ng-migrator status --target {target} --watch[/]",
             title="Stages 3-4 run in Copilot",
         )
@@ -347,10 +343,15 @@ workspace yourself.
 
 ## 1. Set up (once)
 - You need the legacy source directory and the target directory. Ask the user if they did not say.
-- If `<target>/.ng-migrator/state.json` does not exist, run this in the terminal (it scaffolds the
-  Angular 18 workspace with `ng new` and installs packages, which takes a few minutes):
-  `{cmd} run <source> --target <target>{rules_arg}`
-- Call `get_rulebook(target_dir)` once. It is the binding coding standard for every unit.
+- Call `start_migration(source_dir, target_dir{rules_arg})`. It checks Node/npm, analyzes the legacy code and
+  scaffolds the Angular 18 workspace (`ng new`, packages, assets) in the background; if the target
+  already holds a run it resumes it. Then call `setup_status(target_dir)` repeatedly (each call waits
+  up to ~25 s) until `state` is `ready`, telling the user the current `step` every few calls. Setup
+  usually takes 2-6 minutes. Do not run `ng new`, npm or ng-migrator in the terminal yourself.
+- If `state` is `failed`, show the user `error` and stop (typical causes: Node.js too old, the npm
+  registry blocked; `{cmd} doctor` in a terminal gives details).
+- When ready, tell the user the unit and tier counts from `summary`, then call
+  `get_rulebook(target_dir)` once. It is the binding coding standard for every unit.
 
 ## 2. Work loop
 Call `next_task(target_dir)` and act on `kind`:
@@ -465,7 +466,7 @@ def copilot_setup(
     else:
         raise typer.BadParameter("--source must be auto, git, pypi or local")
 
-    rules_arg = f" --rules {rules.resolve().as_posix()}" if rules else ""
+    rules_arg = f', rules_path="{rules.resolve().as_posix()}"' if rules else ""
     agent = AGENT_MD.format(cmd=launcher.shell(), rules_arg=rules_arg)
     portable = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp"), "tools": ["*"]}
     editor = {"type": "stdio", "command": launcher.command, "args": launcher.args("mcp")}

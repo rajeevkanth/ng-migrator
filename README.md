@@ -66,30 +66,26 @@ python3.12 -m venv .venv
 
 ## First migration run
 
-```bash
-# NG="uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator"   (or .venv/bin/ng-migrator)
+In VS Code, open Copilot Chat, select the **ng-migrator** agent and say:
 
-# 0. Check Node.js, npm and access to the package registries
-$NG doctor
-
-# 1. See what you're dealing with (Stage 1 only)
-$NG analyze ../legacy-app --out migration-manifest.json
-
-# 2. Optional: preview the plan and every prompt without touching anything
-$NG run ../legacy-app --target ../modern-angular-app --dry-run --dump-prompts ./prompts
-
-# 3. Scaffold the Angular 18 workspace and initialize the work queue (takes a few minutes: ng new + npm install)
-$NG run ../legacy-app --target ../modern-angular-app --concurrency 5
-
-# 4. Generate: in VS Code Copilot Chat, select the "ng-migrator" agent and say:
-#      Migrate ../legacy-app into ../modern-angular-app
-#    Trust the ng-migrator MCP server when VS Code asks.
-
-# 5. Watch progress in a terminal
-$NG status --target ../modern-angular-app --watch
+```text
+Migrate /path/to/legacy-app into /path/to/modern-angular-app
 ```
 
-The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume at any time: ask the agent to continue. To start over, run `ng-migrator run ... --reset`.
+That's the whole start. The agent calls `start_migration`, and the server checks Node.js and npm, analyzes the legacy code, scaffolds the Angular 18 workspace (`ng new`, packages, assets) in the background, usually in 2–6 minutes, and reports progress in the chat. Then Copilot generates every unit, the engine builds each tier, and after the last tier it loads every route in headless Chrome. Trust the ng-migrator MCP server when VS Code asks.
+
+Optional terminal tools (`NG="uvx --from git+https://github.com/rajeevkanth/ng-migrator ng-migrator"`):
+
+```bash
+$NG doctor                                            # Node.js, npm and registry access
+$NG analyze ../legacy-app --out migration-manifest.json   # Stage 1 only
+$NG run ../legacy-app --target ../modern-angular-app --dry-run --dump-prompts ./prompts   # preview every prompt
+$NG run ../legacy-app --target ../modern-angular-app  # Stages 1-2 from the terminal instead of chat
+$NG status --target ../modern-angular-app --watch     # progress
+$NG check --target ../modern-angular-app              # runtime check of the current build, read-only
+```
+
+The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume at any time: ask the agent to continue. Asking it to migrate into the same target again re-analyzes and queues only new or changed units. To start over, delete the target folder (or `run ... --reset`).
 
 ### `run` options
 
@@ -121,6 +117,8 @@ Re-running `ng-migrator run` on an existing target resumes: unchanged units keep
 
 | Tool | Purpose |
 |---|---|
+| `start_migration` | Stages 1-2 in the background: preflight, analysis, `ng new`, packages, assets, work queue (resumes an existing run) |
+| `setup_status` | Progress of `start_migration`; waits up to ~25 s per call |
 | `analyze(source_dir)` | Stage 1 summary |
 | `get_rulebook(target_dir)` | Sanitized rulebook, loaded once per conversation |
 | `next_task(target_dir)` | Returns `migrate`, `repair`, `build`, `wait` or `done` |

@@ -34,6 +34,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 │   ├── worker.py         # Stage 3+4 orchestration: lease-based work queue, prompts, submit/validate/write, build state machine, stubs
 │   ├── compiler_loop.py  # Build runner, TS/NG diagnostic parser, error->unit mapping, stub rendering, MANUAL_REVIEW.md
 │   ├── mcp_server.py     # MCP tools exposed to Copilot
+│   ├── setup_run.py      # Stages 1-2 as prepare(): shared by `run` and the background start_migration tool
 │   ├── doctor.py         # Preflight: Node/npm versions, npm + PyPI registry reachability, mirror discovery (uv.toml / env)
 │   ├── smoke.py          # Runtime check: serve the build, load every legacy route in headless Chrome (CDP over a pipe), source maps -> units
 │   ├── toolchain.py      # Finds npx when the editor's PATH lacks nvm/Volta/fnm/Homebrew (NG_MIGRATOR_NODE_BIN override)
@@ -122,7 +123,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - `ng-migrator mcp`: the stdio MCP server that VS Code launches.
 - `ng-migrator copilot-setup [--workspace DIR | --global [--user-dir DIR]] [--source auto|git|pypi|local] [--git-url URL] [--pin] [--force]`: writes the agent file and both MCP config formats. With `--global` it writes the agent to the VS Code user profile (`<User>/prompts/ng-migrator.agent.md`) and merges the server into `<User>/mcp.json` (JSONC with comments is backed up to `mcp.json.bak` before rewriting), so the agent is available in every workspace. In `auto` mode it detects the install from `direct_url.json`: a Git install yields `uvx --from git+<url> ng-migrator`, an index install yields `uvx ng-migrator`, and an editable install yields the absolute `.venv` path. Configs generated from a Git or PyPI install are portable and can be committed.
 
-MCP tools: `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `run_build`, `status`.
+MCP tools: `start_migration` (Stages 1-2 in a background thread) and `setup_status` (long-polls its log), `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `run_build`, `status`.
 
 ---
 

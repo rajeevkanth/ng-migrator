@@ -5,6 +5,8 @@ minimal-context work items, file writing, the build/repair loop and the circuit 
 
 Tools
 -----
+start_migration(source, target)     Stages 1-2 in the background: preflight, analysis, ng new, npm install.
+setup_status(target_dir)            Progress of start_migration (waits up to ~25 s for news).
 analyze(source_dir)                 Stage 1 summary (tiers, counts, third-party deps).
 get_rulebook(target_dir)            The sanitized Angular 18 rulebook (load once per conversation).
 next_task(target_dir)               migrate | repair | build | wait | done.
@@ -16,6 +18,7 @@ status(target_dir)                  Progress per tier.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -24,11 +27,13 @@ from mcp.server.mcpserver import MCPServer
 from .analyzer import analyze as run_analysis
 from .analyzer import summarize
 from .models import GeneratedFile, MigratedArtifact
+from .setup_run import SetupJob
 from .worker import Orchestrator
 
 INSTRUCTIONS = """\
 ng-migrator migrates an AngularJS 1.x codebase into a new standalone Angular 18 workspace.
 You (the agent) write the Angular code; the server plans the work, writes files and compiles.
+Start: start_migration(source_dir, target_dir), then setup_status until state is ready.
 Loop: next_task -> (migrate|repair: write code, submit_artifact) | (build: run_build) |
 (wait: let in-flight subagents finish) | (done: report). Load get_rulebook once and follow it.
 """
@@ -43,6 +48,65 @@ def _orch(target_dir: str) -> Orchestrator:
     if orch is None or (orch.is_stale() and not orch.lock.locked()):
         orch = _orchestrators[key] = Orchestrator(Path(key))
     return orch
+
+
+_setups: dict[str, SetupJob] = {}
+SETUP_POLL_S = 25
+
+
+def _key(target_dir: str) -> str:
+    return str(Path(target_dir).expanduser().resolve())
+
+
+@server.tool()
+def start_migration(
+    source_dir: str,
+    target_dir: str,
+    check: str = "tsc",
+    concurrency: int = 5,
+    max_repairs: int = 3,
+    skip_vitest: bool = False,
+    reset: bool = False,
+    rules_path: str = "",
+) -> str:
+    """Start (or resume) a migration: Node/npm preflight, Stage 1 analysis of source_dir, and Stage 2
+    scaffolding of target_dir (ng new, strict tsconfig, packages, assets, work queue). Runs in the
+    background because ng new and npm install take minutes: call setup_status(target_dir) until its
+    state is `ready` (or `failed`), then get_rulebook and next_task. If target_dir already holds a run,
+    it is resumed: unchanged units keep their results and only new or changed units are queued.
+    check: 'tsc' (fast type-check for intermediate tiers) or 'ng' (full ng build every tier); the last
+    tier always uses ng build plus the runtime check. reset=true discards the previous run state.
+    rules_path: a custom rulebook .md (default: the bundled one)."""
+    key = _key(target_dir)
+    job = _setups.get(key)
+    if job is not None and job.state == "running":
+        return json.dumps({"ok": True, "message": "Setup is already running; call setup_status.", **job.report()})
+    job = _setups[key] = SetupJob(str(Path(source_dir).expanduser().resolve()), key)
+    _orchestrators.pop(key, None)
+    rules = Path(rules_path).expanduser() if rules_path else None
+    job.start(check=check, concurrency=concurrency, max_repairs=max_repairs, skip_vitest=skip_vitest, reset=reset,
+              rules=rules)
+    return json.dumps({"ok": True, "message": "Setup started. Call setup_status(target_dir) until state is ready.",
+                       **job.report()}, indent=2)
+
+
+@server.tool()
+async def setup_status(target_dir: str) -> str:
+    """Progress of start_migration for target_dir. Waits up to ~25 seconds for the next step before
+    answering, so call it again while `state` is `running`. Tell the user the current `step` now and
+    then. When `ready`, call get_rulebook then next_task; when `failed`, show the user `error`."""
+    key = _key(target_dir)
+    job = _setups.get(key)
+    if job is None:
+        if (Path(key) / ".ng-migrator" / "state.json").exists():
+            return json.dumps({"state": "ready", "target_dir": key, "next": "call get_rulebook, then next_task"})
+        return json.dumps({"state": "not_started", "target_dir": key, "next": "call start_migration"})
+    if job.state == "running":
+        job.changed.clear()
+        await asyncio.to_thread(job.changed.wait, SETUP_POLL_S)
+    if job.state != "running":
+        _orchestrators.pop(key, None)  # load the fresh state on the next call
+    return json.dumps(job.report(), indent=2)
 
 
 @server.tool()

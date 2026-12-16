@@ -287,3 +287,51 @@ angular.module('demo', ['ui.router'])
     routes = {r.state_name: r for r in m.units["routing:AppRoutes"].routes}
     assert routes["panels"].page_unit == page.id and routes["alerts"].page_unit is None
     assert {c.path: c.unit_id for c in route_checks(m)} == {"/alerts": "controller:AlertsCtrl", "/panels": page.id}
+
+
+def test_start_migration_tool_runs_setup_in_background(tmp_path, monkeypatch):
+    from ng_migrator import mcp_server
+    from ng_migrator.scaffolder import ScaffoldReport, Scaffolder
+
+    def fake_scaffold(self, manifest):
+        (self.target / "src" / "app").mkdir(parents=True, exist_ok=True)
+        (self.target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+        self.log("scaffolded (fake)")
+        return ScaffoldReport()
+
+    monkeypatch.setattr(Scaffolder, "scaffold", fake_scaffold)
+    monkeypatch.setattr(mcp_server, "SETUP_POLL_S", 5)
+    src, target = _app(tmp_path / "src"), tmp_path / "ng"
+
+    async def go():
+        assert json.loads(await mcp_server.setup_status(str(target)))["state"] == "not_started"
+        started = json.loads(mcp_server.start_migration(str(src), str(target)))
+        assert started["ok"] and started["state"] in ("running", "ready")
+        for _ in range(20):
+            report = json.loads(await mcp_server.setup_status(str(target)))
+            if report["state"] != "running":
+                break
+        assert report["state"] == "ready", report
+        assert report["summary"]["units"] >= 5 and any("scaffolded (fake)" in line for line in report["log_tail"])
+        task = json.loads(await mcp_server.next_task(str(target)))
+        assert task["kind"] == "migrate"
+
+    monkeypatch.setattr("ng_migrator.doctor.npm_checks", lambda: [])
+    asyncio.run(go())
+
+
+def test_start_migration_reports_failure(tmp_path, monkeypatch):
+    from ng_migrator import doctor, mcp_server
+
+    monkeypatch.setattr(mcp_server, "SETUP_POLL_S", 5)
+    monkeypatch.setattr(doctor, "npm_checks", lambda: [doctor.Check("Node.js", False, "v16.0.0 (needs >= 18.19.0)", "Upgrade")])
+
+    async def go():
+        mcp_server.start_migration(str(_app(tmp_path / "src")), str(tmp_path / "ng2"))
+        for _ in range(20):
+            report = json.loads(await mcp_server.setup_status(str(tmp_path / "ng2")))
+            if report["state"] != "running":
+                break
+        assert report["state"] == "failed" and "Node.js: v16.0.0" in report["error"]
+
+    asyncio.run(go())

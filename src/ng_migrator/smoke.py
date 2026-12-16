@@ -1,0 +1,420 @@
+"""Runtime check: load every legacy route in the built app with headless Chrome.
+
+`ng build` passing does not mean the app runs: an invalid route table (NG04014), a missing provider
+(NG0201) or a page that renders nothing all compile. After the final build this module serves the
+build output, opens each route the legacy app had and reports:
+
+* console errors (Angular's ErrorHandler output, uncaught exceptions), and
+* routes whose expected component is missing from the page or renders empty.
+
+Chrome is driven over the DevTools protocol on --remote-debugging-pipe (stdlib only), so nothing beyond
+a Chrome/Chromium/Edge install is needed. No LLM is involved.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .models import MigrationManifest, MigrationUnit, UnitKind
+
+SETTLE_TIMEOUT_S = 20  # longest wait for a route's component to appear
+MIN_WAIT_S = 2.0  # always wait this long, so errors from bootstrap and first render are seen
+PARALLEL = 4
+
+
+def find_chrome() -> str | None:
+    env = os.environ.get("NG_MIGRATOR_CHROME")
+    if env and Path(env).exists():
+        return env
+    if sys.platform == "darwin":
+        for app in ("Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"):
+            p = Path(f"/Applications/{app}.app/Contents/MacOS/{app}")
+            if p.exists():
+                return str(p)
+    if sys.platform == "win32":
+        for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""), os.environ.get("LOCALAPPDATA", "")):
+            for rel in (r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"):
+                p = Path(base) / rel
+                if base and p.exists():
+                    return str(p)
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def dist_dir(workspace: Path) -> Path | None:
+    """The browser build output from angular.json (application builder: <outputPath>/browser)."""
+    try:
+        cfg = json.loads((workspace / "angular.json").read_text(encoding="utf-8"))
+        project = next(iter(cfg["projects"].values()))
+        out = project["architect"]["build"]["options"]["outputPath"]
+    except (OSError, ValueError, KeyError, StopIteration):
+        return None
+    base = workspace / (out["base"] if isinstance(out, dict) else out)
+    for d in (base / "browser", base):
+        if (d / "index.html").is_file():
+            return d
+    return None
+
+
+@dataclass
+class RouteCheck:
+    path: str  # URL path in the new app, e.g. /charts/amCharts
+    unit_id: str | None  # the unit expected to render it
+    selector: str | None
+
+
+@dataclass
+class RouteResult:
+    route: RouteCheck
+    errors: list[str] = field(default_factory=list)
+    missing_resources: list[str] = field(default_factory=list)
+    rendered: bool = True
+    empty: bool = False
+    stub: bool = False
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors and self.rendered and not self.empty
+
+
+def _full_paths(routing: MigrationUnit) -> dict[int, str]:
+    """Absolute URL path of each route: ui-router child urls are joined onto their parent state's url."""
+    by_state = {r.state_name: r for r in routing.routes if r.state_name}
+
+    def full(r) -> str:
+        url = (r.path or "").strip()
+        if url.startswith("^"):
+            return url[1:]
+        if r.state_name and "." in r.state_name:
+            parent = by_state.get(r.state_name.rsplit(".", 1)[0])
+            if parent is not None:
+                return full(parent).rstrip("/") + "/" + url.lstrip("/")
+        return url
+
+    return {id(r): "/" + full(r).strip("/") for r in routing.routes}
+
+
+def route_checks(manifest: MigrationManifest) -> list[RouteCheck]:
+    """Leaf routes of the legacy app without parameters, each with the unit expected to render it."""
+    routing = manifest.units.get("routing:AppRoutes")
+    if routing is None:
+        return [RouteCheck("/", None, None)]
+    names = {r.state_name for r in routing.routes if r.state_name}
+    paths = _full_paths(routing)
+    by_name = {}
+    for u in manifest.units.values():
+        if u.kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
+            by_name.setdefault(u.name, u)
+    checks: dict[str, RouteCheck] = {}
+    for r in routing.routes:
+        if r.redirect_to or r.path in ("**", "*", ""):
+            continue
+        if r.state_name and any(n.startswith(r.state_name + ".") for n in names):
+            continue  # a parent state; its children are checked
+        path = paths[id(r)]
+        if ":" in path or "*" in path:
+            continue
+        unit = manifest.units.get(r.page_unit) if r.page_unit else None
+        for name in (r.component, r.controller):
+            if unit is None and name and name in by_name:
+                unit = by_name[name]
+        checks.setdefault(path, RouteCheck(path, unit.id if unit else None, unit.selector if unit else None))
+    return [checks[p] for p in sorted(checks)] or [RouteCheck("/", None, None)]
+
+
+class _SpaHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args) -> None:  # quiet
+        pass
+
+    def send_head(self):
+        local = Path(self.translate_path(self.path))
+        if not local.exists() and "." not in Path(self.path.split("?")[0]).name:
+            self.path = "/index.html"  # client-side route: serve the app shell
+        return super().send_head()
+
+
+class StaticServer:
+    """Serves the build output on 127.0.0.1 with an index.html fallback, in a background thread."""
+
+    def __init__(self, root: Path):
+        handler = functools.partial(_SpaHandler, directory=str(root))
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __enter__(self) -> "StaticServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class Chrome:
+    """Headless Chrome driven over --remote-debugging-pipe (fd 3 in, fd 4 out, NUL-separated JSON)."""
+
+    def __init__(self, exe: str):
+        self.exe = exe
+        self.profile = tempfile.TemporaryDirectory(prefix="ng-migrator-chrome-")
+        self.proc: subprocess.Popen | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.next_id = 0
+        self.pending: dict[int, asyncio.Future] = {}
+        self.listeners: dict[str, list] = {}  # sessionId -> callbacks
+
+    async def __aenter__(self) -> "Chrome":
+        self.loop = asyncio.get_running_loop()
+        cmd_r, cmd_w = os.pipe()
+        out_r, out_w = os.pipe()
+
+        def child() -> None:  # runs in the child: put the pipes on fds 3 and 4
+            os.dup2(cmd_r, 3)
+            os.dup2(out_w, 4)
+
+        self.proc = subprocess.Popen(
+            [self.exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             "--disable-extensions", "--remote-debugging-pipe", f"--user-data-dir={self.profile.name}", "about:blank"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            preexec_fn=child, close_fds=False,
+        )
+        os.close(cmd_r)
+        os.close(out_w)
+        self.writer = os.fdopen(cmd_w, "wb", buffering=0)
+        self.reader = os.fdopen(out_r, "rb", buffering=0)
+        threading.Thread(target=self._read, daemon=True).start()
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        try:
+            await asyncio.wait_for(self.send("Browser.close"), 5)
+        except Exception:
+            pass
+        if self.proc:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for f in (self.writer, self.reader):
+            try:
+                f.close()
+            except OSError:
+                pass
+        self.profile.cleanup()
+
+    def _read(self) -> None:
+        buf = b""
+        while True:
+            chunk = self.reader.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\0" in buf:
+                raw, buf = buf.split(b"\0", 1)
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                self.loop.call_soon_threadsafe(self._dispatch, msg)
+        self.loop.call_soon_threadsafe(self._closed)
+
+    def _closed(self) -> None:
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_exception(RuntimeError("Chrome exited"))
+
+    def _dispatch(self, msg: dict) -> None:
+        if "id" in msg:
+            fut = self.pending.pop(msg["id"], None)
+            if fut and not fut.done():
+                if "error" in msg:
+                    fut.set_exception(RuntimeError(msg["error"].get("message", "CDP error")))
+                else:
+                    fut.set_result(msg.get("result", {}))
+        else:
+            for cb in self.listeners.get(msg.get("sessionId", ""), []):
+                cb(msg.get("method", ""), msg.get("params", {}))
+
+    async def send(self, method: str, params: dict | None = None, session: str | None = None) -> dict:
+        self.next_id += 1
+        msg = {"id": self.next_id, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        fut = self.loop.create_future()
+        self.pending[self.next_id] = fut
+        self.writer.write(json.dumps(msg).encode() + b"\0")
+        return await fut
+
+
+def _remote_text(obj: dict) -> str:
+    return str(obj.get("value", obj.get("description", obj.get("unserializableValue", ""))))
+
+
+async def _check(chrome: Chrome, base_url: str, route: RouteCheck, sem: asyncio.Semaphore) -> RouteResult:
+    async with sem:
+        result = RouteResult(route)
+        target = (await chrome.send("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await chrome.send("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+
+        def on_event(method: str, params: dict) -> None:
+            if method == "Runtime.consoleAPICalled" and params.get("type") in ("error", "assert"):
+                text = " ".join(_remote_text(a) for a in params.get("args", []))
+                if text and text not in result.errors:
+                    result.errors.append(text)
+            elif method == "Runtime.exceptionThrown":
+                d = params.get("exceptionDetails", {})
+                text = _remote_text(d.get("exception", {})) or d.get("text", "uncaught exception")
+                if text not in result.errors:
+                    result.errors.append(text)
+            elif method == "Network.responseReceived" and params.get("response", {}).get("status") == 404:
+                result.missing_resources.append(params["response"].get("url", ""))
+
+        chrome.listeners[session] = [on_event]
+        try:
+            for domain in ("Runtime.enable", "Network.enable", "Page.enable"):
+                await chrome.send(domain, session=session)
+            await chrome.send("Page.navigate", {"url": base_url + route.path}, session=session)
+            sel = json.dumps(route.selector) if route.selector else "null"
+            probe = (
+                f"(() => {{ const s = {sel}; if (!s) return document.readyState === 'complete' ? 'none' : 'loading';"
+                " const el = document.querySelector(s); if (!el) return 'missing';"
+                " if (el.textContent.includes('TODO') && el.querySelector('.ng-migrator-todo')) return 'stub';"
+                " return el.children.length || el.textContent.trim() ? 'rendered' : 'empty'; })()"
+            )
+            state, waited = "missing", 0.0
+            while waited < SETTLE_TIMEOUT_S:
+                await asyncio.sleep(0.5)
+                waited += 0.5
+                r = await chrome.send("Runtime.evaluate", {"expression": probe, "returnByValue": True}, session=session)
+                state = r.get("result", {}).get("value", "missing")
+                if state in ("rendered", "stub", "none") and waited >= MIN_WAIT_S:
+                    break
+            await asyncio.sleep(0.5)  # let errors thrown during the first render arrive
+            result.rendered = state not in ("missing", "loading")
+            result.empty = state == "empty"
+            result.stub = state == "stub"
+        except Exception as exc:  # Chrome crashed or the protocol failed for this page
+            result.errors.append(f"runtime check failed: {exc}")
+        finally:
+            chrome.listeners.pop(session, None)
+            try:
+                await chrome.send("Target.closeTarget", {"targetId": target})
+            except Exception:
+                pass
+        return result
+
+
+async def run_smoke(workspace: Path, manifest: MigrationManifest) -> tuple[list[RouteResult] | None, str]:
+    """Check every route. Returns (results, note); results is None when the check could not run."""
+    if sys.platform == "win32":
+        return None, "runtime check skipped: not supported on Windows yet (needs --remote-debugging-pipe fds)"
+    chrome = find_chrome()
+    if chrome is None:
+        return None, "runtime check skipped: no Chrome, Chromium or Edge found (set NG_MIGRATOR_CHROME)"
+    root = dist_dir(workspace)
+    if root is None:
+        return None, "runtime check skipped: no build output with index.html (check outputPath in angular.json)"
+    checks = route_checks(manifest)
+    sem = asyncio.Semaphore(PARALLEL)
+    with StaticServer(root) as server:
+        async with Chrome(chrome) as browser:
+            results = await asyncio.gather(*(_check(browser, server.base_url, c, sem) for c in checks))
+    return list(results), f"runtime check: {sum(r.ok for r in results)}/{len(results)} route(s) clean"
+
+
+# --------------------------------------------------------------------------- #
+# Source maps: stack frames in the dev build -> workspace source files
+# --------------------------------------------------------------------------- #
+
+_B64 = {c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+FRAME_RE = re.compile(r"(?:https?://[^/\s]+)?/([\w./-]+\.m?js):(\d+):(\d+)")
+
+
+def _vlq(segment: str) -> list[int]:
+    out, value, shift = [], 0, 0
+    for ch in segment:
+        digit = _B64[ch]
+        value += (digit & 31) << shift
+        if digit & 32:
+            shift += 5
+        else:
+            out.append(-(value >> 1) if value & 1 else value >> 1)
+            value = shift = 0
+    return out
+
+
+class SourceMaps:
+    """Lazily decoded `<bundle>.js.map` files from the build output."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.cache: dict[str, tuple[list[str], list[list[tuple[int, int, int]]]] | None] = {}
+
+    def _load(self, bundle: str):
+        if bundle not in self.cache:
+            path = self.root / (bundle + ".map")
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self.cache[bundle] = None
+                return None
+            lines: list[list[tuple[int, int, int]]] = []
+            src = line = 0
+            for row in data.get("mappings", "").split(";"):
+                col, segs = 0, []
+                for seg in filter(None, row.split(",")):
+                    v = _vlq(seg)
+                    col += v[0]
+                    if len(v) >= 4:
+                        src += v[1]
+                        line += v[2]
+                        segs.append((col, src, line))
+                        # v[3] (source column) is not needed
+                lines.append(segs)
+            self.cache[bundle] = (data.get("sources", []), lines)
+        return self.cache[bundle]
+
+    def lookup(self, bundle: str, line: int, column: int) -> tuple[str, int] | None:
+        """(source path, 1-based line) for a 1-based line / 1-based column in a bundle."""
+        m = self._load(bundle)
+        if not m or line < 1 or line > len(m[1]):
+            return None
+        sources, lines = m
+        best = None
+        for col, src, sline in lines[line - 1]:
+            if col <= column - 1:
+                best = (src, sline)
+            else:
+                break
+        if best is None or best[0] >= len(sources):
+            return None
+        path = sources[best[0]].replace("webpack:///", "").lstrip("./")
+        return path, best[1] + 1
+
+    def frames(self, text: str) -> list[tuple[str, int]]:
+        """Source locations of the stack frames in an error message, innermost first."""
+        out = []
+        for bundle, line, col in FRAME_RE.findall(text):
+            hit = self.lookup(bundle, int(line), int(col))
+            if hit and hit not in out:
+                out.append(hit)
+        return out

@@ -23,6 +23,7 @@ class UnitKind(str, Enum):
     CONTROLLER = "controller"
     DIRECTIVE = "directive"
     COMPONENT = "component"
+    PAGE = "page"  # a routed template with no controller of its own
     FILTER = "filter"
     ROUTING = "routing"
     APP_ROOT = "app_root"
@@ -30,7 +31,7 @@ class UnitKind(str, Enum):
 
 INJECTABLE_KINDS = {UnitKind.CONSTANT, UnitKind.VALUE, UnitKind.SERVICE, UnitKind.FACTORY, UnitKind.PROVIDER}
 SERVICE_KINDS = {UnitKind.SERVICE, UnitKind.FACTORY, UnitKind.PROVIDER}
-VIEW_KINDS = {UnitKind.CONTROLLER, UnitKind.DIRECTIVE, UnitKind.COMPONENT, UnitKind.FILTER}
+VIEW_KINDS = {UnitKind.CONTROLLER, UnitKind.DIRECTIVE, UnitKind.COMPONENT, UnitKind.PAGE, UnitKind.FILTER}
 
 
 class SourceSpan(BaseModel):
@@ -67,6 +68,7 @@ class RouteDef(BaseModel):
     template_file: str | None = None
     redirect_to: str | None = None
     state_name: str | None = None  # ui-router state name
+    page_unit: str | None = None  # unit id of the page component that renders template_file
 
 
 class MigrationUnit(BaseModel):
@@ -216,6 +218,7 @@ class RunState(BaseModel):
     results: dict[str, UnitResult] = Field(default_factory=dict)
     completed_tiers: list[int] = Field(default_factory=list)
     build_history: list[str] = Field(default_factory=list)  # short summaries
+    runtime_check: bool = True  # after the final build, load every route in headless Chrome
     finished: bool = False
 
 

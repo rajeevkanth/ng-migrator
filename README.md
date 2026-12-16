@@ -103,6 +103,19 @@ The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume
 | `--dry-run` / `--dump-prompts DIR` | | Plan only. Optionally write every unit's prompt and the sanitized rulebook to `DIR`. |
 | `--skip-install` / `--skip-vitest` | | Skip npm installs or the Vitest setup |
 | `--skip-checks` | | Skip the Node.js / npm-registry preflight that runs before scaffolding |
+| `--no-runtime-check` | Don't load every route in headless Chrome after the final build |
+
+## What "done" means
+
+A run finishes only when the app builds **and** runs: after the final `ng build`, the engine serves the build and opens every route of the legacy app in headless Chrome (Chrome, Chromium or Edge must be installed). Console errors, exceptions and pages that render nothing go back to Copilot as repairs, mapped to the responsible unit through source maps. Run the same check yourself, read-only, with:
+
+```bash
+ng-migrator check --target ./modern-app
+```
+
+Coverage: routes that render a template with no controller get their own page component, partials pulled in with `ng-include` are part of the including unit, and the legacy `assets/`, `img/`, `images/`, `fonts/`, `media/` and `static/` folders are copied into `public/` with the same URLs. Global stylesheets assembled by the legacy build (for example gulp-injected Sass) are not migrated yet.
+
+Re-running `ng-migrator run` on an existing target resumes: unchanged units keep their results, and only new or changed units are queued.
 
 ## MCP tools (used by the agent)
 

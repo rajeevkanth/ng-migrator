@@ -28,15 +28,18 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from .analyzer import EVENT_BUS_ID, load_manifest, render_unit_source, write_manifest
+from .smoke import RouteResult, SourceMaps, dist_dir, run_smoke
 from .compiler_loop import (
     append_manual_review,
     append_unowned_errors,
     assign_to_units,
+    incomplete_routes,
     render_stub,
     render_stub_spec,
     run_build,
 )
 from .models import (
+    BuildDiagnostic,
     GeneratedFile,
     MigratedArtifact,
     MigrationManifest,
@@ -97,10 +100,43 @@ KIND_GUIDE = {
     UnitKind.CONTROLLER: "Standalone OnPush component. `vm.x` / `$scope.x` state becomes signals; methods become class methods.",
     UnitKind.COMPONENT: "Standalone OnPush component. `bindings` -> input()/output()/model(); `$onInit` -> constructor or effect; `$onDestroy` -> DestroyRef.",
     UnitKind.DIRECTIVE: "Element directives with templates become standalone components; attribute directives become standalone @Directive with `host` bindings.",
+    UnitKind.PAGE: "Routed page: a standalone OnPush component whose template is the legacy route template, translated to Angular control flow. It has no legacy controller; import the child components, directives and pipes it uses (listed in its dependencies) and add only the state the template needs. `ng-controller=\"X\"` blocks become that controller's component element.",
     UnitKind.FILTER: "Standalone pure pipe implementing PipeTransform with precise types.",
-    UnitKind.ROUTING: "Export `routes: Routes` from app.routes.ts. Prefer `loadComponent` for routed components; `**` wildcard last.",
+    UnitKind.ROUTING: "Export `routes: Routes` from app.routes.ts. Prefer `loadComponent` for routed components; `**` wildcard last. Every route object needs `component`, `loadComponent`, `redirectTo`, `children` or `loadChildren`: one with only path/title/data makes Angular reject the whole route table at startup (NG04014, a blank page) even though it compiles. Use the routes table below; a parent state that only held `<ui-view>` becomes a route with `children` and no component.",
     UnitKind.APP_ROOT: "AppComponent (selector app-root) with the shell layout from index.html and <router-outlet />. Put run/config block logic in services, APP_INITIALIZER or app.config.ts (you may replace src/app/app.config.ts via additional_files).",
 }
+
+
+TRACK_NULLISH_RE = re.compile(r"@for\s*\([^;)]*;\s*track\s+[^;){]*(?:\?\?|\?\.)[^;){]*")
+
+
+def _unit_fingerprint(u: MigrationUnit) -> tuple:
+    """What a unit's generated code depends on: if any of this changes, the unit must be regenerated."""
+    return (u.target_ts_path, u.class_name, u.selector, sorted(u.internal_deps), list(u.template_files),
+            [r.model_dump() for r in u.routes])
+
+
+def _reopen_changed_units(state: RunState, previous: MigrationManifest | None, manifest: MigrationManifest) -> list[str]:
+    """On resume, queue units that are new since the last analysis or whose inputs changed, and reopen their
+    tiers (and every later tier, whose builds they can affect). Unchanged units keep their results."""
+    reopened: list[str] = []
+    for uid in sorted(manifest.units):
+        old_unit = previous.units.get(uid) if previous else None
+        r = state.results.get(uid)
+        if r is None:
+            state.results[uid] = UnitResult(unit_id=uid)
+            reopened.append(uid)
+        elif old_unit is not None and _unit_fingerprint(old_unit) != _unit_fingerprint(manifest.units[uid]):
+            if r.status != UnitStatus.PENDING:
+                r.status, r.repair_attempts, r.last_errors = UnitStatus.PENDING, 0, []
+                r.lease_token = r.lease_kind = r.leased_at = None
+                reopened.append(uid)
+    if reopened:
+        first = min(manifest.units[u].tier for u in reopened)
+        state.completed_tiers = [t for t in state.completed_tiers if t < first]
+        state.current_wave = 0
+        state.finished = False
+    return reopened
 
 
 def _strip_fences(code: str) -> str:
@@ -216,10 +252,12 @@ class Orchestrator:
         check: str = "ng",
         max_repairs: int = 3,
         reset: bool = False,
+        runtime_check: bool = True,
     ) -> "Orchestrator":
         target = target.resolve()
         d = target / STATE_DIR
         d.mkdir(parents=True, exist_ok=True)
+        previous = load_manifest(d / "manifest.json") if (d / "manifest.json").exists() and not reset else None
         write_manifest(manifest, d / "manifest.json")
         rulebook = load_rulebook(rules_path)
         (d / "rulebook.md").write_text(rulebook.text, encoding="utf-8")
@@ -227,8 +265,10 @@ class Orchestrator:
         if state_path.exists() and not reset:
             state = RunState.model_validate_json(state_path.read_text(encoding="utf-8"))
             state.concurrency, state.check, state.max_repairs = concurrency, check, max_repairs
-            for uid in manifest.units:  # units added since the last analysis
-                state.results.setdefault(uid, UnitResult(unit_id=uid))
+            state.runtime_check = runtime_check
+            reopened = _reopen_changed_units(state, previous, manifest)
+            if reopened:
+                state.build_history.append(f"resume: {len(reopened)} new or changed unit(s) queued: {', '.join(reopened)}")
         else:
             state = RunState(
                 source_root=manifest.source_root,
@@ -236,6 +276,7 @@ class Orchestrator:
                 concurrency=concurrency,
                 check=check,
                 max_repairs=max_repairs,
+                runtime_check=runtime_check,
                 results={uid: UnitResult(unit_id=uid) for uid in sorted(manifest.units)},
             )
         _atomic_write(state_path, state.model_dump_json(indent=2))
@@ -492,7 +533,7 @@ class Orchestrator:
     def _routes_table(self, unit: MigrationUnit) -> str:
         rows = ["| legacy path/state | renders | Angular component | import from |", "|---|---|---|---|"]
         for r in unit.routes:
-            target = None
+            target = self.manifest.units.get(r.page_unit) if r.page_unit else None
             for name in (r.controller, r.component):
                 for u in self.manifest.units.values():
                     if name and u.name == name and u.kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
@@ -532,6 +573,65 @@ class Orchestrator:
     # ------------------------------------------------------------------ #
     # Submission
     # ------------------------------------------------------------------ #
+
+    def _runtime_diagnostics(self, results: list[RouteResult]) -> list[BuildDiagnostic]:
+        """Turn runtime-check findings into diagnostics on the files of the units that should fix them."""
+        units = self.manifest.units
+        owners = self._owners()
+        root = dist_dir(self.target)
+        maps = SourceMaps(root) if root else None
+
+        def ts_of(uid: str | None) -> str | None:
+            return units[uid].target_ts_path if uid and uid in units else None
+
+        def first_line(e: str) -> str:
+            return re.sub(r"^(?:ERROR|Uncaught)\s+", "", e.strip()).split("\n")[0][:400]
+
+        everywhere = set.intersection(*(set(map(first_line, r.errors)) for r in results)) if len(results) > 1 else set()
+        by_class = {u.class_name: uid for uid, u in units.items() if u.class_name}
+        diags: list[BuildDiagnostic] = []
+        seen: set[tuple] = set()
+
+        def add(file: str | None, line: int | None, msg: str, code: str = "RUNTIME") -> None:
+            key = (file, msg)
+            if key not in seen:
+                seen.add(key)
+                diags.append(BuildDiagnostic(code=code, message=msg, file=file, line=line, column=1 if line else None))
+
+        for res in results:
+            route = res.route
+            for err in res.errors:
+                msg = first_line(err)
+                where = f" on route {route.path}" if msg not in everywhere else " on every route"
+                file, line = None, None
+                for src, ln in (maps.frames(err) if maps else []):
+                    if src in owners:
+                        file, line = src, ln
+                        break
+                if file is None:
+                    if "NG04" in msg or "configuration of route" in msg:
+                        file = ts_of("routing:AppRoutes")
+                    elif "NullInjectorError" in msg and "Environment Injector" in msg:
+                        file = ts_of("app_root:AppComponent")  # a root provider is missing from app.config.ts
+                        msg += " (register the provider in src/app/app.config.ts)"
+                    else:
+                        named = [uid for cls, uid in by_class.items() if re.search(rf"\b_?{re.escape(cls)}\b", msg)]
+                        if named:
+                            file = ts_of(named[0])
+                        elif msg in everywhere:
+                            file = ts_of("app_root:AppComponent")  # the shell renders on every route
+                        else:
+                            file = ts_of(route.unit_id)
+                add(file, line, f"runtime error{where}: {msg}")
+            if not res.rendered and route.selector:
+                add(ts_of("routing:AppRoutes"), None,
+                    f"route {route.path} did not render <{route.selector}> ({route.unit_id}); make the route load that component")
+            elif res.empty:
+                add(ts_of(route.unit_id), None, f"route {route.path}: <{route.selector}> rendered no content")
+        missing = sorted({u for r in results for u in r.missing_resources})
+        for url in missing[:30]:
+            add(None, None, f"404 for {url} (copy the asset into public/ or src/assets/ and fix the path)", "RUNTIME404")
+        return diags
 
     def _owners(self) -> dict[str, str]:
         owners: dict[str, str] = {}
@@ -581,6 +681,23 @@ class Orchestrator:
                 raise ValueError("ts_code is empty")
             if not artifact.public_interface_summary.strip():
                 raise ValueError("public_interface_summary is required")
+            for label, code in (("ts_code", ts_code), ("html_code", artifact.html_code)):
+                m = TRACK_NULLISH_RE.search(code or "")
+                if m:
+                    raise ValueError(
+                        f"{label}: `{m.group(0).strip()}`: Angular 18 miscompiles `??` and `?.` in a @for track "
+                        "expression (runtime ReferenceError: tmp_N_N is not defined). Track a plain property, "
+                        "$index, or a method call such as `track trackById($index, item)`."
+                    )
+            if unit.kind == UnitKind.ROUTING:
+                bad = incomplete_routes(ts_code)
+                if bad:
+                    raise ValueError(
+                        "These routes have no component, loadComponent, redirectTo, children or loadChildren, so "
+                        "Angular would reject the whole route table at startup (NG04014, a blank page): "
+                        + ", ".join(f"'{b}'" for b in bad)
+                        + ". Point each one at its page component from the routes table, or give it children."
+                    )
             owners = self._owners()
             extras = [(self._validate_extra(unit, f, owners), _strip_fences(f.content)) for f in artifact.additional_files]
 
@@ -652,6 +769,15 @@ class Orchestrator:
             mode = "ng" if tier.index == last_tier else self.state.check
             result = await run_build(self.target, mode)
             summary = {"tier": tier.index, "command": result.command, "exit_code": result.exit_code}
+
+            if result.ok and tier.index == last_tier and self.state.runtime_check:
+                runtime, note = await run_smoke(self.target, self.manifest)
+                summary["runtime_check"] = note
+                self.state.build_history.append(f"tier {tier.index}: {note}")
+                if runtime is not None:
+                    diags = self._runtime_diagnostics(runtime)
+                    if diags:
+                        result = result.model_copy(update={"ok": False, "diagnostics": diags})
 
             if result.ok:
                 for uid, r in self.state.results.items():

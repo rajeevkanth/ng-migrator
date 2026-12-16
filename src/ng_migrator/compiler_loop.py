@@ -309,3 +309,70 @@ def append_unowned_errors(workspace: Path, tier: int, errors: list[str]) -> None
             "that are already stubbed, so the engine could not dispatch a repair.\n\n"
             "```text\n" + "\n".join(errors) + "\n```\n\n"
         )
+
+
+ROUTE_TARGET_KEYS = {"component", "loadComponent", "redirectTo", "children", "loadChildren"}
+
+
+def incomplete_routes(ts: str) -> list[str]:
+    """Paths of route objects that have `path` but nothing to render or redirect to.
+
+    Angular rejects the whole route table at startup when one exists (NG04014, a blank page), but the
+    TypeScript compiler accepts it. This is a small scanner, not a parser: it skips strings, template
+    literals and comments, and records the top-level keys of every object literal.
+    """
+    frames: list[dict] = []  # object literal frames: keys, path, expect_key
+    nest: list[str] = []  # open brackets, to know whether a key belongs to the innermost object
+    bad: list[str] = []
+    i, n = 0, len(ts)
+    ident = re.compile(r"""([A-Za-z_$][\w$]*|'[^']*'|"[^"]*")\s*:""")
+    string = re.compile(r"""\s*(['"`])((?:\\.|(?!\1).)*)\1""")
+    while i < n:
+        c = ts[i]
+        if ts.startswith("//", i):
+            j = ts.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if ts.startswith("/*", i):
+            j = ts.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c in "'\"`":
+            j = i + 1
+            while j < n and ts[j] != c:
+                j += 2 if ts[j] == "\\" else 1
+            i = j + 1
+            continue
+        in_obj = bool(nest) and nest[-1] == "{" and bool(frames)
+        if in_obj and frames[-1]["expect_key"] and not c.isspace():
+            frames[-1]["expect_key"] = False
+            m = ident.match(ts, i)
+            if m:
+                key = m.group(1).strip("'\"")
+                frames[-1]["keys"].add(key)
+                i = m.end()
+                if key == "path":
+                    sm = string.match(ts, i)
+                    if sm:
+                        frames[-1]["path"] = sm.group(2)
+                continue
+        if c == "{":
+            in_array = bool(nest) and nest[-1] == "["  # route objects are array elements
+            nest.append("{")
+            frames.append({"keys": set(), "path": None, "expect_key": True, "route": in_array})
+        elif c in "([":
+            nest.append(c)
+        elif c in ")]":
+            if nest:
+                nest.pop()
+        elif c == "}":
+            if nest:
+                nest.pop()
+            if frames:
+                f = frames.pop()
+                if f["route"] and "path" in f["keys"] and not (f["keys"] & ROUTE_TARGET_KEYS):
+                    bad.append(f["path"] if f["path"] is not None else "?")
+        elif c == "," and in_obj:
+            frames[-1]["expect_key"] = True
+        i += 1
+    return bad

@@ -103,6 +103,7 @@ def run(
     skip_vitest: bool = typer.Option(False, "--skip-vitest", help="Do not add @analogjs/vitest-angular"),
     reset: bool = typer.Option(False, "--reset", help="Discard previous run state in the target"),
     skip_checks: bool = typer.Option(False, "--skip-checks", help="Skip the Node/npm-registry preflight before scaffolding"),
+    no_runtime_check: bool = typer.Option(False, "--no-runtime-check", help="Do not load every route in headless Chrome after the final build"),
 ) -> None:
     """Stages 1-2 and queue setup. Generation and self-healing (stages 3-4) are then driven by the
     `ng-migrator` Copilot agent through the MCP server."""
@@ -138,6 +139,8 @@ def run(
         return
 
     console.rule("[bold]Stage 2: scaffolding Angular 18 workspace")
+    if reset:
+        (target / ".ng-migrator" / "state.json").unlink(missing_ok=True)
     scaffolder = Scaffolder(target, skip_install=skip_install, skip_vitest=skip_vitest, log=lambda s: console.print(f"[dim]{s}[/]"))
     try:
         report = scaffolder.scaffold(m)
@@ -151,7 +154,13 @@ def run(
 
     from .worker import Orchestrator
 
-    orch = Orchestrator.initialize(m, target, rules, concurrency=concurrency, check=check, max_repairs=max_repairs, reset=reset)
+    orch = Orchestrator.initialize(
+        m, target, rules, concurrency=concurrency, check=check, max_repairs=max_repairs, reset=reset,
+        runtime_check=not no_runtime_check,
+    )
+    resumed = [h for h in orch.state.build_history if h.startswith("resume:")]
+    if resumed and resumed[-1] == orch.state.build_history[-1]:
+        console.print(f"[yellow]{resumed[-1]}[/]")
     console.rule("[bold]Ready for Copilot")
     console.print(
         Panel.fit(
@@ -232,6 +241,38 @@ def build(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-
 
     result = asyncio.run(Orchestrator(target).build())
     console.print_json(json.dumps(result))
+
+
+@app.command("check")
+def runtime_check(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t")) -> None:
+    """Load every legacy route in the built app (headless Chrome) and list console errors and empty pages.
+    Read-only: run `ng build` first; this does not change the run state."""
+    from .analyzer import load_manifest
+    from .smoke import run_smoke
+
+    target = target.resolve()
+    manifest = load_manifest(target / ".ng-migrator" / "manifest.json")
+    with console.status("Loading every route in headless Chrome..."):
+        results, note = asyncio.run(run_smoke(target, manifest))
+    console.print(note)
+    if results is None:
+        raise typer.Exit(1)
+    table = Table("Route", "Result", "Detail")
+    for r in results:
+        if r.ok:
+            table.add_row(r.route.path, "[green]ok[/]" + (" (stub)" if r.stub else ""), "")
+            continue
+        detail = [escape(e.strip().splitlines()[0][:160]) for e in r.errors[:3]]
+        if not r.rendered:
+            detail.append(f"<{r.route.selector}> not rendered")
+        elif r.empty:
+            detail.append(f"<{r.route.selector}> is empty")
+        table.add_row(r.route.path, "[red]fail[/]", "\n".join(detail))
+    console.print(table)
+    missing = sorted({u for r in results for u in r.missing_resources})
+    if missing:
+        console.print(f"[yellow]{len(missing)} missing resource(s) (404):[/] " + ", ".join(escape(m) for m in missing[:10]))
+    raise typer.Exit(0 if all(r.ok for r in results) else 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -319,7 +360,10 @@ Call `next_task(target_dir)` and act on `kind`:
   If it returns `ok: false`, fix the problem and submit again with the same lease. If you truly
   cannot do the unit, call `release_task` with a reason.
 - `build`: call `run_build(target_dir)`. Then tell the user in one line: tier, pass/fail, repairs
-  queued, units stubbed.
+  queued, units stubbed. After the last tier, `run_build` also loads every route of the app in
+  headless Chrome (`runtime_check` in the result); console errors, empty pages and routes that do not
+  render their component come back as `repair` tasks like compile errors do. A passing build is not
+  the finish line: keep calling `next_task` until it returns `done`.
 - `wait`: other workers hold leases. If you started subagents, wait for them. Otherwise call
   `next_task` again.
 - `done`: call `status(target_dir)`, summarize the result, and point to `MANUAL_REVIEW.md` if any
@@ -337,6 +381,11 @@ Only the coordinator starts subagents; workers never do.
 - Output native standalone Angular 18 only: signals, `inject()`, `input()`/`output()`,
   `@if`/`@for`, OnPush, functional interceptors and guards. No NgModules, no ngUpgrade or hybrid code.
 - Keep the exported symbol names and paths the task gives you; other units import them.
+- Never leave something out silently. If a task's context lacks what you need (a route with no
+  component to load, a template you were not given), say so in `release_task` instead of submitting
+  code that compiles but does not work.
+- `repair` errors marked `runtime error` happened in the browser, not the compiler: read the route,
+  message and source line, and fix the behaviour (missing provider, bad template expression, empty view).
 - `public_interface_summary` must be declaration-only TypeScript (no bodies), because dependent
   units see only this summary.
 - Never edit `<target>/.ng-migrator/` or write files in the target with your own edit tools.

@@ -35,6 +35,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 │   ├── compiler_loop.py  # Build runner, TS/NG diagnostic parser, error->unit mapping, stub rendering, MANUAL_REVIEW.md
 │   ├── mcp_server.py     # MCP tools exposed to Copilot
 │   ├── doctor.py         # Preflight: Node/npm versions, npm + PyPI registry reachability, mirror discovery (uv.toml / env)
+│   ├── smoke.py          # Runtime check: serve the build, load every legacy route in headless Chrome (CDP over a pipe), source maps -> units
 │   ├── toolchain.py      # Finds npx when the editor's PATH lacks nvm/Volta/fnm/Homebrew (NG_MIGRATOR_NODE_BIN override)
 │   ├── launcher.py       # How configs launch the tool: uvx from git / PyPI, or the local executable (PEP 610 detection)
 │   └── models.py         # Pydantic: manifest, units, MigratedArtifact, WorkTask, RunState, diagnostics
@@ -65,7 +66,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
   - **0:** constants, values, utilities, and the `EventBusService`. The engine generates `EventBusService` deterministically, with no agent task.
   - **1:** leaf services.
   - **2:** composite services.
-  - **3:** controllers, components, directives and filters, with their templates.
+  - **3:** controllers, components, directives, filters and pages, with their templates. A route that renders a template with no controller of its own gets a `page` unit (a routed component), so every route has something to load.
   - **4:** routing, then the app root.
 - **Waves:** each tier is split into waves using intra-tier dependencies. These include template usage, such as pipes and child components. Units within a wave can run in parallel.
 - **Cycle breaking:** a sorted iterative DFS removes back edges and records them in `deferred_deps` and `cycles_broken`. A dependency on a later tier is also deferred.
@@ -104,6 +105,9 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
   - The stub keeps the exported symbol and its selector or pipe name. Service stubs use `[member: string]: any` so dependents still compile.
   - The broken attempt is preserved under `.ng-migrator/broken/`, and full diagnostics are appended to `MANUAL_REVIEW.md`. The pipeline continues.
 - **Unrepairable errors:** errors in files no unit owns are logged to `MANUAL_REVIEW.md` and the tier is completed. A failed build with no parseable diagnostics does not advance the tier.
+- **Runtime check:** after the last tier's `ng build` passes, `smoke.py` serves the build output and opens every legacy leaf route in headless Chrome. Console errors, uncaught exceptions, routes that don't render their expected component and empty components become `RUNTIME` diagnostics, mapped to units through the dev build's source maps (else: route config → routing unit, missing root provider → app root, error on every route → app root, otherwise the route's unit). They go through the same repair/stub loop. 404s go to `MANUAL_REVIEW.md`. Off with `run --no-runtime-check`; skipped (with a note) when no Chrome/Chromium/Edge is found or on Windows.
+- **Submit-time checks:** a routing unit whose route objects have `path` but no `component`/`loadComponent`/`redirectTo`/`children`/`loadChildren` is rejected (it compiles but Angular rejects the table at startup, NG04014). `@for` `track` expressions with `??` or `?.` are rejected (Angular 18 miscompiles them: `tmp_N_N is not defined`). A `templateUrl` without `html_code` is rejected; a referenced sibling `.scss` without `scss_code` is written empty.
+- **Resume:** re-running `run` on an existing target re-analyzes, keeps every unit whose inputs (planned path, deps, templates, routes) are unchanged, queues new or changed units, and reopens their tiers.
 - **State:** all run state is in `<target>/.ng-migrator/` (`manifest.json`, `state.json`, `rulebook.md`), so runs can resume. The MCP server reloads state if another process rewrites it.
 
 ---
@@ -113,6 +117,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - `ng-migrator run <source_dir> --target <dir> [--rules <md>] --concurrency 5 [--check ng|tsc] [--max-repairs 3] [--dry-run [--dump-prompts DIR]] [--skip-install] [--skip-vitest] [--skip-checks] [--reset]`: runs Stages 1–2 and initializes the queue. Stages 3–4 are then driven from Copilot Chat. `--dry-run` writes nothing to the target.
 - `ng-migrator status --target <dir> [--watch]`: rich progress bars per tier, plus in-flight tasks, repairs used, stubs and build history.
 - `ng-migrator build --target <dir>`: runs the current tier's build from the terminal.
+- `ng-migrator check --target <dir>`: read-only runtime check of the current build output (every route in headless Chrome).
 - `ng-migrator doctor`: checks Node.js >= 18.19, npm, and whether the npm registry and the PyPI index (from `UV_DEFAULT_INDEX`, `UV_INDEX_URL`, `PIP_INDEX_URL` or `~/.config/uv/uv.toml`) are reachable. Corporate networks often block the public registries; the hints point at a mirror. `run` runs the Node/npm part before scaffolding unless `--skip-checks` is given.
 - `ng-migrator mcp`: the stdio MCP server that VS Code launches.
 - `ng-migrator copilot-setup [--workspace DIR | --global [--user-dir DIR]] [--source auto|git|pypi|local] [--git-url URL] [--pin] [--force]`: writes the agent file and both MCP config formats. With `--global` it writes the agent to the VS Code user profile (`<User>/prompts/ng-migrator.agent.md`) and merges the server into `<User>/mcp.json` (JSONC with comments is backed up to `mcp.json.bak` before rewriting), so the agent is available in every workspace. In `auto` mode it detects the install from `direct_url.json`: a Git install yields `uvx --from git+<url> ng-migrator`, an index install yields `uvx ng-migrator`, and an editable install yields the absolute `.venv` path. Configs generated from a Git or PyPI install are portable and can be committed.

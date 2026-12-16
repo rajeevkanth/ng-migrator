@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +72,10 @@ export const appConfig: ApplicationConfig = {
   ],
 };
 """
+
+
+# Top-level folders of the legacy source served as static files (copied to public/ unchanged).
+STATIC_ASSET_DIRS = ("assets", "img", "images", "fonts", "media", "static")
 
 
 @dataclass
@@ -250,14 +255,46 @@ class Scaffolder:
         if self.dry_run:
             self.report.commands.append("write src/app/app.config.ts (provideRouter + provideHttpClient)")
             return
-        (self.target / "src" / "app" / "app.config.ts").write_text(APP_CONFIG_TS, encoding="utf-8")
+        config = self.target / "src" / "app" / "app.config.ts"
+        if (self.target / ".ng-migrator" / "state.json").exists() and config.exists():
+            # Resuming: the app root unit may have added providers to it since the first run.
+            self.report.skipped.append("app.config.ts (kept: resuming an existing run)")
+        else:
+            config.write_text(APP_CONFIG_TS, encoding="utf-8")
         (self.target / ".ng-migrator").mkdir(exist_ok=True)
+
+    def copy_static_assets(self, manifest: MigrationManifest) -> None:
+        """Copy the legacy app's static asset folders (images, fonts, ...) into public/, keeping their URLs:
+        <source>/assets/img/x.png is served at /assets/img/x.png. Existing files are not overwritten."""
+        source = Path(manifest.source_root)
+        copied = 0
+        for name in STATIC_ASSET_DIRS:
+            src_dir = source / name
+            if not src_dir.is_dir():
+                continue
+            dest_dir = self.target / "public" / name
+            if self.dry_run:
+                self.log(f"[dry-run] copy {src_dir} -> {dest_dir}")
+                continue
+            for f in sorted(src_dir.rglob("*")):
+                if not f.is_file() or f.suffix.lower() in (".js", ".ts", ".html", ".scss", ".sass", ".less"):
+                    continue
+                out = dest_dir / f.relative_to(src_dir)
+                if out.exists():
+                    continue
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, out)
+                copied += 1
+            self.report.commands.append(f"copy {src_dir} -> {dest_dir}")
+        if copied:
+            self.log(f"copied {copied} static asset file(s) into public/")
 
     def scaffold(self, manifest: MigrationManifest) -> ScaffoldReport:
         self.create_workspace()
         self.enforce_strict_tsconfig()
         self.setup_vitest()
         self.apply_package_map(manifest)
+        self.copy_static_assets(manifest)
         self.write_engine_files()
         return self.report
 

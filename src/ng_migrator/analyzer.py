@@ -78,6 +78,7 @@ BASE_TIER = {
     UnitKind.CONTROLLER: 3,
     UnitKind.DIRECTIVE: 3,
     UnitKind.COMPONENT: 3,
+    UnitKind.PAGE: 3,
     UnitKind.FILTER: 3,
     UnitKind.ROUTING: 4,
     UnitKind.APP_ROOT: 4,
@@ -549,6 +550,8 @@ class Analyzer:
         self._build_units(registrations)
         self._attach_events(events)
         self._pair_ng_controller_templates()
+        self._build_route_pages()
+        self._follow_includes()
         self._resolve_dependencies()
         self._assign_tiers()
         self._plan_targets()
@@ -685,10 +688,6 @@ class Analyzer:
                 for ctrl in self._units_named(route.controller, {UnitKind.CONTROLLER}):
                     if route.template_file not in ctrl.template_files:
                         ctrl.template_files.append(route.template_file)
-            elif route.template_file and not route.controller and not route.component:
-                m.warnings.append(
-                    f"route '{route.path or route.state_name}' renders {route.template_file} without a controller"
-                )
 
     def _build_app_root(self, blocks: list[tuple[_Registration, _Resolved]]) -> None:
         m = self.manifest
@@ -744,6 +743,55 @@ class Analyzer:
                 for ctrl in self._units_named(name, {UnitKind.CONTROLLER}):
                     if rel not in ctrl.template_files:
                         ctrl.template_files.append(rel)
+
+    def _build_route_pages(self) -> None:
+        """A route that renders a template with no controller or component of its own gets a `page` unit:
+        a routed component whose template is that file. Without it the route has nothing to load."""
+        m = self.manifest
+        routing = m.units.get(ROUTING_ID)
+        if routing is None:
+            return
+        for route in routing.routes:
+            if not route.template_file or route.controller or route.component:
+                continue
+            owners = [u for u in m.units.values() if route.template_file in u.template_files and u.kind != UnitKind.PAGE]
+            if len(owners) == 1 and owners[0].kind in (UnitKind.CONTROLLER, UnitKind.COMPONENT):
+                route.page_unit = owners[0].id  # e.g. the template's single ng-controller
+                continue
+            existing = [u for u in m.units.values() if u.kind == UnitKind.PAGE and route.template_file in u.template_files]
+            if existing:
+                route.page_unit = existing[0].id
+                continue
+            label = route.state_name or re.sub(r"/:[^/]+", "", route.path or "").strip("/") or "home"
+            name = camel(re.sub(r"[^A-Za-z0-9]+", " ", label)) + "Page"
+            unit = MigrationUnit(
+                id=self._new_id(UnitKind.PAGE, name), name=name, kind=UnitKind.PAGE,
+                module=routing.module, source_file=route.template_file, template_files=[route.template_file],
+            )
+            m.units[unit.id] = unit
+            route.page_unit = unit.id
+
+    def _follow_includes(self) -> None:
+        """Partials pulled in by ng-include="'x.html'" (or any attribute naming a project .html file, such as
+        include-with-scope="x.html") are part of the including unit's view, so they join its templates.
+        A partial that is already another unit's template stays with that unit."""
+        m = self.manifest
+        attr = re.compile(r"""=\s*["']\s*'?\s*([\w./-]+\.html)\s*'?\s*["']""")
+        dynamic = re.compile(r"""ng-include\s*=\s*["'](?!\s*')([^"']+)["']""")
+        owned = {t: u.id for u in sorted(m.units.values(), key=lambda u: u.id) for t in u.template_files}
+        for u in sorted(m.units.values(), key=lambda u: u.id):
+            queue = list(u.template_files)
+            while queue:
+                rel = queue.pop(0)
+                html = self._html.get(rel, "")
+                for url in attr.findall(html):
+                    inc = self._resolve_template(url, rel)
+                    if not inc or inc in u.template_files or owned.get(inc, u.id) != u.id:
+                        continue
+                    u.template_files.append(inc)
+                    queue.append(inc)
+                for expr in dynamic.findall(html):
+                    m.warnings.append(f"{u.id}: dynamic ng-include \"{expr.strip()}\" in {rel} cannot be resolved statically")
 
     def _attach_events(self, events: list[tuple[str, int, EventUsage]]) -> None:
         m = self.manifest
@@ -801,6 +849,8 @@ class Analyzer:
                 internal.append(EVENT_BUS_ID)
             if u.kind == UnitKind.ROUTING:
                 for r in u.routes:
+                    if r.page_unit:
+                        internal.append(r.page_unit)
                     for name in (r.controller, r.component):
                         for target in self._units_named(name or "", {UnitKind.CONTROLLER, UnitKind.COMPONENT}):
                             internal.append(target.id)
@@ -820,8 +870,12 @@ class Analyzer:
         pipes = set(re.findall(r"\|\s*([A-Za-z_$][\w$]*)", html))
         tags = {t.lower() for t in re.findall(r"<([a-zA-Z][\w-]*)", html)}
         attrs = {a.lower() for a in re.findall(r"\s([a-zA-Z][\w-]*)(?=[\s=>/])", html)}
+        controllers = set(re.findall(r"""ng-controller\s*=\s*["']\s*([A-Za-z_$][\w$]*)""", html)) if unit.kind == UnitKind.PAGE else set()
         for other in sorted(self.manifest.units.values(), key=lambda x: x.id):
             if other.id == unit.id:
+                continue
+            if other.kind == UnitKind.CONTROLLER and other.name in controllers:
+                used.append(other.id)
                 continue
             if other.kind == UnitKind.FILTER and other.name in pipes:
                 used.append(other.id)
@@ -1028,6 +1082,9 @@ def _plan(u: MigrationUnit) -> tuple[str, str, str | None]:
     if k == UnitKind.COMPONENT:
         base = _strip_suffix(u.name, ("Component",))
         return f"src/app/{_feature_dir(u, 'shared')}/{kebab(base)}.component.ts", f"{pascal(base)}Component", f"app-{kebab(base)}"
+    if k == UnitKind.PAGE:
+        base = _strip_suffix(u.name, ("Page",))
+        return f"src/app/{_feature_dir(u, 'pages')}/{kebab(base)}-page.component.ts", f"{pascal(base)}PageComponent", f"app-{kebab(base)}-page"
     if k == UnitKind.DIRECTIVE:
         base = _strip_suffix(u.name, ("Directive",))
         if u.template_files or u.inline_template:

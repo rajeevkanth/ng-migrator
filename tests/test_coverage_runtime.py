@@ -1,0 +1,266 @@
+"""Coverage (page units, includes, resume) and the runtime check (routes in headless Chrome)."""
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+from ng_migrator import smoke
+from ng_migrator.analyzer import analyze
+from ng_migrator.compiler_loop import incomplete_routes
+from ng_migrator.models import MigratedArtifact, UnitKind, UnitStatus
+from ng_migrator.smoke import RouteCheck, RouteResult, SourceMaps, route_checks
+from ng_migrator.worker import Orchestrator, TaskKind
+
+RULES = Path(__file__).resolve().parents[1] / "rules" / "angularjs-to-angular-18.instructions.md"
+
+APP_JS = """
+angular.module('demo', ['ui.router'])
+  .config(['$stateProvider', function ($stateProvider) {
+    $stateProvider
+      .state('pages', { url: '/pages', abstract: true, template: '<div ui-view></div>' })
+      .state('pages.home', { url: '/home', templateUrl: 'app/home/home.html' })
+      .state('pages.users', { url: '/users', templateUrl: 'app/users/users.html', controller: 'UsersCtrl' });
+  }])
+  .component('userBadge', { templateUrl: 'app/badge/badge.html', bindings: { name: '<' } })
+  .controller('UsersCtrl', ['$scope', function ($scope) { $scope.users = []; }]);
+"""
+
+
+def _app(root: Path, with_home: bool = True) -> Path:
+    files = {
+        "app/app.js": APP_JS if with_home else APP_JS.replace(
+            ".state('pages.home', { url: '/home', templateUrl: 'app/home/home.html' })\n      ", ""),
+        "app/home/home.html": "<h1>Home</h1>\n<user-badge name=\"'x'\"></user-badge>\n<div ng-include=\"'app/home/part.html'\"></div>\n",
+        "app/home/part.html": "<p>partial</p>\n",
+        "app/users/users.html": "<ul><li ng-repeat=\"u in users\">{{u}}</li></ul>\n",
+        "app/badge/badge.html": "<span>{{$ctrl.name}}</span>\n",
+        "index.html": "<html ng-app=\"demo\"><body><div ui-view></div></body></html>\n",
+    }
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    return root
+
+
+# --------------------------------------------------------------------------- #
+# Coverage
+# --------------------------------------------------------------------------- #
+
+
+def test_template_only_route_gets_a_page_unit(tmp_path):
+    m = analyze(_app(tmp_path / "src"))
+    page = m.units["page:pagesHomePage"]
+    assert page.kind == UnitKind.PAGE and page.tier == 3
+    assert page.template_files == ["app/home/home.html", "app/home/part.html"]  # the ng-include partial joins it
+    assert page.target_ts_path == "src/app/home/pages-home-page.component.ts"
+    assert page.class_name == "PagesHomePageComponent" and page.selector == "app-pages-home-page"
+    assert "component:userBadge" in page.internal_deps
+    routing = m.units["routing:AppRoutes"]
+    home = next(r for r in routing.routes if r.state_name == "pages.home")
+    assert home.page_unit == page.id and page.id in routing.internal_deps
+    users = next(r for r in routing.routes if r.state_name == "pages.users")
+    assert users.page_unit is None and users.controller == "UsersCtrl"  # controller routes are unchanged
+    assert not [w for w in m.warnings if "without a controller" in w]
+
+
+def test_route_checks_join_ui_router_urls(tmp_path):
+    m = analyze(_app(tmp_path / "src"))
+    checks = {c.path: c for c in route_checks(m)}
+    assert set(checks) == {"/pages/home", "/pages/users"}  # the abstract parent is not loaded itself
+    assert checks["/pages/home"].selector == "app-pages-home-page"
+    assert checks["/pages/users"].unit_id == "controller:UsersCtrl"
+
+
+def _artifact(orch: Orchestrator, uid: str) -> MigratedArtifact:
+    u = orch.manifest.units[uid]
+    name = u.class_name or "x"
+    ts = f"export class {name} {{}}\n" if u.kind != UnitKind.ROUTING else (
+        "import { Routes } from '@angular/router';\nexport const routes: Routes = [{ path: '', redirectTo: 'x', pathMatch: 'full' }];\n")
+    return MigratedArtifact(ts_file_path=u.target_ts_path, ts_code=ts, public_interface_summary="x")
+
+
+async def _finish(orch: Orchestrator) -> None:
+    async def fake_build(workspace, mode="ng"):
+        from ng_migrator.models import BuildResult
+        return BuildResult(ok=True, exit_code=0, command="fake", output="")
+
+    import ng_migrator.worker as worker_mod
+    original = worker_mod.run_build
+    worker_mod.run_build = fake_build
+    try:
+        for _ in range(200):
+            task = await orch.next_task()
+            if task.kind in (TaskKind.MIGRATE, TaskKind.REPAIR):
+                await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+            elif task.kind == TaskKind.BUILD:
+                assert (await orch.build())["ok"]
+            elif task.kind == TaskKind.DONE:
+                return
+        raise AssertionError("queue did not finish")
+    finally:
+        worker_mod.run_build = original
+
+
+def test_resume_queues_new_and_changed_units_only(tmp_path):
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    before = analyze(_app(tmp_path / "old", with_home=False))
+    orch = Orchestrator.initialize(before, target, RULES, runtime_check=False)
+    asyncio.run(_finish(orch))
+    assert orch.state.finished
+
+    after = analyze(_app(tmp_path / "old", with_home=True))  # same source root, now with the page route
+    orch = Orchestrator.initialize(after, target, RULES, runtime_check=False)
+    res = orch.state.results
+    assert res["page:pagesHomePage"].status == UnitStatus.PENDING
+    assert res["routing:AppRoutes"].status == UnitStatus.PENDING  # its routes and deps changed
+    assert res["controller:UsersCtrl"].status == UnitStatus.PASSED  # untouched
+    assert res["component:userBadge"].status == UnitStatus.PASSED
+    assert not orch.state.finished and 3 not in orch.state.completed_tiers and 0 in orch.state.completed_tiers
+    assert orch.state.build_history[-1].startswith("resume: 2 new or changed unit(s)")
+
+    # Resuming again with the same analysis changes nothing.
+    orch = Orchestrator.initialize(after, target, RULES, runtime_check=False)
+    assert not orch.state.build_history[-1].startswith("resume: ") or orch.state.build_history.count(
+        orch.state.build_history[-1]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Submit-time checks
+# --------------------------------------------------------------------------- #
+
+
+def test_incomplete_routes():
+    ts = """
+    export const routes: Routes = [
+      { path: '', redirectTo: '/dashboard', pathMatch: 'full' },
+      { path: 'charts', title: 'Charts', data: { sidebarMeta: { order: 1 } }, children: [
+          { path: 'am', title: 'am', data: { x: { path: 'not-a-route' } } },
+          { path: 'js', loadComponent: () => import('./js').then((m) => m.Js) },
+      ] },
+      // { path: 'commented', title: 'x' },
+      { path: 'dashboard', title: 'Dashboard, with { braces }' },
+      { path: '**', redirectTo: '/dashboard' },
+    ];
+    """
+    assert incomplete_routes(ts) == ["am", "dashboard"]
+
+
+def test_submit_rejects_nullish_track(tmp_path):
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(_app(tmp_path / "src")), target, RULES)
+
+    async def go():
+        while True:
+            task = await orch.next_task()
+            assert task.kind == TaskKind.MIGRATE
+            if task.unit_id == "component:userBadge":
+                break
+            await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+        bad = MigratedArtifact(
+            ts_file_path="", ts_code="export class UserBadgeComponent {}\n", public_interface_summary="x",
+            html_code="@for (u of users; track u.id ?? $index) { <b>{{ u }}</b> }",
+        )
+        with pytest.raises(ValueError, match="tmp_N_N"):
+            await orch.submit(task.unit_id, task.lease_token, bad)
+
+    asyncio.run(go())
+
+
+# --------------------------------------------------------------------------- #
+# Runtime check: source maps and error -> unit mapping
+# --------------------------------------------------------------------------- #
+
+
+def _vlq_encode(n: int) -> str:
+    chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    v = (-n << 1) | 1 if n < 0 else n << 1
+    out = ""
+    while True:
+        digit = v & 31
+        v >>= 5
+        out += chars[digit | (32 if v else 0)]
+        if not v:
+            return out
+
+
+def test_source_map_lookup(tmp_path):
+    # main.js line 1: col 0 -> a.ts:1, col 10 -> b.html:5 ; line 2: col 4 -> a.ts:3
+    seg = lambda *v: "".join(_vlq_encode(x) for x in v)  # noqa: E731
+    mappings = seg(0, 0, 0, 0) + "," + seg(10, 1, 4, 0) + ";" + seg(4, -1, -2, 0)
+    (tmp_path / "main.js.map").write_text(json.dumps(
+        {"version": 3, "sources": ["src/app/a.ts", "src/app/b.html"], "mappings": mappings}))
+    sm = SourceMaps(tmp_path)
+    assert sm.lookup("main.js", 1, 5) == ("src/app/a.ts", 1)
+    assert sm.lookup("main.js", 1, 12) == ("src/app/b.html", 5)
+    assert sm.lookup("main.js", 2, 9) == ("src/app/a.ts", 3)
+    err = "ReferenceError: x\n    at f (http://127.0.0.1:1234/main.js:1:12)\n    at g (http://127.0.0.1:1234/main.js:2:9)"
+    assert sm.frames(err) == [("src/app/b.html", 5), ("src/app/a.ts", 3)]
+
+
+def test_runtime_diagnostics_map_to_units(tmp_path):
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(_app(tmp_path / "src")), target, RULES)
+    for uid in ("page:pagesHomePage", "controller:UsersCtrl", "routing:AppRoutes", "app_root:AppComponent"):
+        orch.state.results[uid].written_files = [orch.manifest.units[uid].target_ts_path]
+    home = RouteCheck("/pages/home", "page:pagesHomePage", "app-pages-home-page")
+    users = RouteCheck("/pages/users", "controller:UsersCtrl", "app-users")
+    results = [
+        RouteResult(home, errors=["ERROR RuntimeError: NG04014: Invalid configuration of route 'x'",
+                                  "ERROR TypeError: shell broke"], rendered=False),
+        RouteResult(users, errors=["ERROR TypeError: shell broke",
+                                   "ERROR NullInjectorError: R3InjectorError(Environment Injector)[_ToastrService]",
+                                   "Error: UsersComponent exploded"], missing_resources=["http://h/assets/a.png"]),
+    ]
+    by_file = {}
+    for d in orch._runtime_diagnostics(results):
+        by_file.setdefault(d.file, []).append(d.message)
+    routes, root = "src/app/app.routes.ts", "src/app/app.component.ts"
+    users_ts = orch.manifest.units["controller:UsersCtrl"].target_ts_path
+    assert any("NG04014" in m for m in by_file[routes])
+    assert any("did not render <app-pages-home-page>" in m for m in by_file[routes])
+    assert any("shell broke" in m and "every route" in m for m in by_file[root])
+    assert any("NullInjectorError" in m and "app.config.ts" in m for m in by_file[root])
+    assert any("UsersComponent exploded" in m for m in by_file[users_ts])
+    assert any("404" in m for m in by_file[None])
+
+
+# --------------------------------------------------------------------------- #
+# Runtime check end to end (needs a local Chrome / Chromium / Edge)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.skipif(smoke.find_chrome() is None, reason="no Chrome/Chromium/Edge installed")
+def test_run_smoke_in_headless_chrome(tmp_path):
+    m = analyze(_app(tmp_path / "src"))
+    ws = tmp_path / "ng"
+    out = ws / "dist" / "demo" / "browser"
+    out.mkdir(parents=True)
+    (ws / "angular.json").write_text(json.dumps(
+        {"projects": {"demo": {"architect": {"build": {"options": {"outputPath": "dist/demo"}}}}}}))
+    (out / "index.html").write_text("""<!doctype html><html><body><script>
+      setTimeout(() => {
+        if (location.pathname === '/pages/home') {
+          document.body.innerHTML = '<app-pages-home-page><h1>Home</h1></app-pages-home-page>';
+          console.error('ERROR Error: boom on home');
+        } else {
+          document.body.innerHTML = '<app-users></app-users>';
+        }
+      }, 300);
+    </script></body></html>""")
+    results, note = asyncio.run(smoke.run_smoke(ws, m))
+    assert results is not None, note
+    by_path = {r.route.path: r for r in results}
+    home, users = by_path["/pages/home"], by_path["/pages/users"]
+    assert home.rendered and not home.empty and any("boom on home" in e for e in home.errors)
+    assert users.rendered and users.empty and not users.errors
+    assert note == "runtime check: 0/2 route(s) clean"

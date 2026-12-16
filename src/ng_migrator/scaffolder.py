@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from .models import MigrationManifest
+from .toolchain import node_env
 
 # Pins chosen for Angular 18 compatibility. Edit <target>/package-map.json to change them.
 DEFAULT_PACKAGE_MAP: dict[str, dict] = {
@@ -154,7 +155,7 @@ class Scaffolder:
             self.log(f"[dry-run] {line}")
             return True
         self.log(f"$ {line}")
-        proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+        proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, env=node_env())
         if proc.returncode != 0:
             tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-25:])
             msg = f"command failed ({proc.returncode}): {line}\n{tail}"

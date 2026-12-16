@@ -19,6 +19,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .models import BuildDiagnostic, BuildResult, MigrationUnit, UnitKind
+from .toolchain import node_env
 
 BUILD_TIMEOUT_S = 1800
 
@@ -51,10 +52,18 @@ def build_command(mode: str) -> list[str]:
 
 async def run_build(workspace: Path, mode: str = "ng") -> BuildResult:
     cmd = build_command(mode)
-    env = {**os.environ, "NO_COLOR": "1", "FORCE_COLOR": "0", "CI": "1", "NG_CLI_ANALYTICS": "false"}
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, cwd=str(workspace), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-    )
+    env = {**node_env(), "NO_COLOR": "1", "FORCE_COLOR": "0", "CI": "1", "NG_CLI_ANALYTICS": "false"}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(workspace), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+    except FileNotFoundError:
+        return BuildResult(
+            ok=False, exit_code=-1, command=" ".join(cmd),
+            output=f"{cmd[0]} was not found. The MCP server's PATH is {env.get('PATH', '')!r}. Install Node.js "
+            "18.19+ or set NG_MIGRATOR_NODE_BIN to the folder that contains npx in the server's env "
+            "(mcp.json), then restart the ng-migrator server.",
+        )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=BUILD_TIMEOUT_S)
     except asyncio.TimeoutError:

@@ -27,6 +27,7 @@ The coding standard is `rules/angularjs-to-angular-18.instructions.md`, sanitize
 
 - [uv](https://docs.astral.sh/uv/), which provides `uvx`. uv also downloads Python 3.11+ if it's missing.
 - Node.js 18.19 or later and npm (for the Angular 18 CLI)
+  - VS Code often starts MCP servers with a minimal `PATH` that doesn't include nvm, so the engine looks for `npx` itself: nvm (default alias, then the newest version), Volta, fnm, Homebrew and `/usr/local/bin`. If your Node lives somewhere else, set `NG_MIGRATOR_NODE_BIN` to the folder that contains `npx`, in the server's `env` in `mcp.json`.
 - VS Code with GitHub Copilot (agent mode, with MCP servers enabled)
 
 ## Quick start (no clone, no virtualenv)

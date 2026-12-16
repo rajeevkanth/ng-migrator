@@ -20,6 +20,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from .toolchain import node_env
+
 MIN_NODE = (18, 19, 0)
 NPM_DEFAULT = "https://registry.npmjs.org/"
 PYPI_DEFAULT = "https://pypi.org/simple/"
@@ -59,11 +61,12 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
 
 
 def _cmd_output(cmd: list[str]) -> str | None:
-    exe = shutil.which(cmd[0])
+    env = node_env()
+    exe = shutil.which(cmd[0], path=env.get("PATH", ""))
     if not exe:
         return None
     try:
-        proc = subprocess.run([exe, *cmd[1:]], text=True, capture_output=True, timeout=30)
+        proc = subprocess.run([exe, *cmd[1:]], text=True, capture_output=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout.strip() if proc.returncode == 0 else None

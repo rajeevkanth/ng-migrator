@@ -35,6 +35,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 │   ├── compiler_loop.py  # Build runner, TS/NG diagnostic parser, error->unit mapping, stub rendering, MANUAL_REVIEW.md
 │   ├── mcp_server.py     # MCP tools exposed to Copilot
 │   ├── doctor.py         # Preflight: Node/npm versions, npm + PyPI registry reachability, mirror discovery (uv.toml / env)
+│   ├── toolchain.py      # Finds npx when the editor's PATH lacks nvm/Volta/fnm/Homebrew (NG_MIGRATOR_NODE_BIN override)
 │   ├── launcher.py       # How configs launch the tool: uvx from git / PyPI, or the local executable (PEP 610 detection)
 │   └── models.py         # Pydantic: manifest, units, MigratedArtifact, WorkTask, RunState, diagnostics
 └── tests/

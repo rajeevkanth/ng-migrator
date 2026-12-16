@@ -29,18 +29,18 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 #   ✘ [ERROR] TS2339: Property 'x' does not exist on type 'Y'. [plugin angular-compiler]
 #
 #       src/app/users/user.service.ts:12:10:
-ESBUILD_HEAD_RE = re.compile(r"\[ERROR\]\s+(?P<code>(?:TS|NG)\d+):\s*(?P<msg>.*?)(?:\s+\[plugin [^\]]+\])?\s*$")
+ESBUILD_HEAD_RE = re.compile(r"\[ERROR\]\s+(?P<code>(?:TS|NG)-?\d+):\s*(?P<msg>.*?)(?:\s+\[plugin [^\]]+\])?\s*$")
 ESBUILD_LOC_RE = re.compile(r"^\s+(?P<file>[^\s:]+\.(?:ts|html|scss|css)):(?P<line>\d+):(?P<col>\d+):\s*$")
 # webpack / older CLI:  Error: src/app/x.ts:3:10 - error TS2304: Cannot find name 'y'.
 WEBPACK_RE = re.compile(
-    r"(?P<file>[^\s:()]+\.(?:ts|html|scss|css)):(?P<line>\d+):(?P<col>\d+)\s+-\s+error\s+(?P<code>(?:TS|NG)\d+):\s*(?P<msg>.*)$"
+    r"(?P<file>[^\s:()]+\.(?:ts|html|scss|css)):(?P<line>\d+):(?P<col>\d+)\s+-\s+error\s+(?P<code>(?:TS|NG)-?\d+):\s*(?P<msg>.*)$"
 )
 # tsc --pretty false:  src/app/x.ts(3,10): error TS2304: Cannot find name 'y'.
 TSC_RE = re.compile(
     r"^(?P<file>[^\s()]+\.(?:ts|tsx))\((?P<line>\d+),(?P<col>\d+)\):\s+error\s+(?P<code>TS\d+):\s*(?P<msg>.*)$"
 )
 # Location-less errors (e.g. "error TS5023: Unknown compiler option" or "[ERROR] Could not resolve ...")
-BARE_ERROR_RE = re.compile(r"(?:^|\s)error\s+(?P<code>(?:TS|NG)\d+):\s*(?P<msg>.*)$")
+BARE_ERROR_RE = re.compile(r"(?:^|\s)error\s+(?P<code>(?:TS|NG)-?\d+):\s*(?P<msg>.*)$")
 RESOLVE_ERROR_RE = re.compile(r"\[ERROR\]\s+(?P<msg>Could not resolve .*)$")
 
 

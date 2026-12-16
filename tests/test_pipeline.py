@@ -281,3 +281,41 @@ def test_launcher_pypi_and_local():
     assert launch.from_direct_url(None).shell("mcp") == "uvx ng-migrator mcp"
     editable = {"url": "file:///x", "dir_info": {"editable": True}}
     assert launch.from_direct_url(editable).mode == "local"
+
+
+def test_parse_hyphenated_ts_code():
+    out = (
+        "✘ [ERROR] TS-992008: Could not find stylesheet file './content-top.component.scss'. [plugin angular-compiler]\n"
+        "\n"
+        "    src/app/theme/components/content-top/content-top.component.ts:11:12:\n"
+        "      11 │   styleUrl: './content-top.component.scss',\n"
+    )
+    diags = parse_diagnostics(out)
+    assert [(d.code, d.file, d.line) for d in diags] == [
+        ("TS-992008", "src/app/theme/components/content-top/content-top.component.ts", 11)
+    ]
+
+
+async def _lease(orch: Orchestrator, uid: str):
+    while True:
+        task = await orch.next_task()
+        assert task.kind in (TaskKind.MIGRATE, TaskKind.REPAIR), task.kind
+        if task.unit_id == uid:
+            return task
+        await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+
+
+async def test_submit_writes_empty_stylesheet_and_requires_template(orch):
+    uid = "constant:API_URL"
+    unit = orch.manifest.units[uid]
+    stem = Path(unit.target_ts_path).name[: -len(".ts")]
+    ts = (f"@Component({{ selector: 'x', templateUrl: './{stem}.html', styleUrl: './{stem}.scss' }})\n"
+          f"export class {unit.class_name} {{}}\n")
+    task = await _lease(orch, uid)
+    base = dict(ts_file_path=unit.target_ts_path, ts_code=ts, public_interface_summary="x")
+    with pytest.raises(ValueError, match="html_code is empty"):
+        await orch.submit(uid, task.lease_token, MigratedArtifact(**base))
+    res = await orch.submit(uid, task.lease_token, MigratedArtifact(**base, html_code="<p>hi</p>"))
+    scss = unit.target_ts_path[: -len(".ts")] + ".scss"
+    assert scss in res["written"] and any("empty stylesheet" in n for n in res["notes"])
+    assert (orch.target / scss).read_text().startswith("/*")

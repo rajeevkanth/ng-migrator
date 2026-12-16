@@ -600,8 +600,17 @@ class Orchestrator:
                 files[html_path] = _strip_fences(artifact.html_code)
                 if PurePosixPath(html_path).name not in ts_code:
                     notes.append(f"warning: html_code given but ts_code does not reference ./{PurePosixPath(html_path).name}")
+            html_name, scss_name = PurePosixPath(html_path).name, PurePosixPath(scss_path).name
+            if not artifact.html_code.strip() and re.search(rf"""templateUrl\s*:\s*['"`]\./{re.escape(html_name)}['"`]""", ts_code):
+                raise ValueError(
+                    f"ts_code uses templateUrl ./{html_name} but html_code is empty. Send the template in html_code "
+                    "(every submission must include it, repairs too), or use an inline template."
+                )
             if artifact.scss_code.strip():
                 files[scss_path] = _strip_fences(artifact.scss_code)
+            elif re.search(rf"""styleUrls?\s*:\s*\[?\s*['"`]\./{re.escape(scss_name)}['"`]""", ts_code):
+                files[scss_path] = "/* No component styles. */\n"
+                notes.append(f"scss_code was empty but ts_code references ./{scss_name}; wrote an empty stylesheet")
             if artifact.spec_code.strip():
                 files[spec_path] = _strip_fences(artifact.spec_code)
             for path, content in extras:

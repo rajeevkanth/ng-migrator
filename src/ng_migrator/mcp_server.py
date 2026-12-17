@@ -179,6 +179,14 @@ async def submit_artifact(
 
 
 @server.tool()
+async def reclaim_tasks(target_dir: str) -> str:
+    """Return every in-flight (leased) task to the queue. Use it when next_task keeps answering `wait` for
+    tasks that none of your subagents is working on, e.g. leased in an earlier chat or before your context
+    was summarized. Never call it while your own subagents are still working: their submits would fail."""
+    return await _orch(target_dir).reclaim()
+
+
+@server.tool()
 async def release_task(target_dir: str, unit_id: str, lease_token: str, reason: str = "") -> str:
     """Return a leased task to the queue without submitting (e.g. you cannot complete it)."""
     return await _orch(target_dir).release(unit_id, lease_token, reason)

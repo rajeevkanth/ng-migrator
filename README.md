@@ -124,6 +124,7 @@ Re-running `ng-migrator run` on an existing target resumes: unchanged units keep
 | `next_task(target_dir)` | Returns `migrate`, `repair`, `build`, `wait` or `done` |
 | `submit_artifact(...)` | Code for a leased unit: `ts_code`, `html_code`, `scss_code`, `spec_code`, `public_interface_summary`, `additional_files` |
 | `release_task(...)` | Hand a lease back |
+| `reclaim_tasks(target_dir)` | Free leases held by an earlier chat (also done by `start_migration` on resume) |
 | `run_build(target_dir)` | Tier build, error mapping, repair queueing and stubs |
 | `status(target_dir)` | Progress |
 

@@ -69,6 +69,7 @@ class RouteDef(BaseModel):
     redirect_to: str | None = None
     state_name: str | None = None  # ui-router state name
     page_unit: str | None = None  # unit id of the page component that renders template_file
+    parent_state: str | None = None  # ui-router `parent:` key (dotted state names imply it otherwise)
 
 
 class MigrationUnit(BaseModel):
@@ -96,6 +97,10 @@ class MigrationUnit(BaseModel):
     selector: str | None = None
     # Set when the engine handles the unit itself and Copilot gets no task, with the reason.
     inlined: str | None = None
+    # Directives/components this one requires as an ancestor (`require: '^parent'`), as unit ids.
+    requires: list[str] = Field(default_factory=list)
+    # Included partials (ng-include, $uibModal templates in markup) owned by another unit: path -> unit id.
+    included_units: dict[str, str] = Field(default_factory=dict)
 
 
 class Tier(BaseModel):

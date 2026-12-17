@@ -24,6 +24,7 @@ from tree_sitter import Language, Node, Parser
 from .models import (
     INJECTABLE_KINDS,
     SERVICE_KINDS,
+    VIEW_KINDS,
     EventContract,
     EventUsage,
     MigrationManifest,
@@ -493,6 +494,8 @@ def _route_from_object(f: _File, obj: Node, route: RouteDef) -> RouteDef:
             route.redirect_to = sval
         elif key == "name" and sval:
             route.state_name = sval
+        elif key == "parent" and sval:
+            route.parent_state = sval
     return route
 
 
@@ -550,9 +553,12 @@ class Analyzer:
         self._build_units(registrations)
         self._attach_events(events)
         self._pair_ng_controller_templates()
+        self._pair_dialog_templates()
         self._build_route_pages()
         self._follow_includes()
+        self._find_requires()
         self._resolve_dependencies()
+        self._skip_unused_views()
         self._assign_tiers()
         self._plan_targets()
         self._third_party()
@@ -744,6 +750,41 @@ class Analyzer:
                     if rel not in ctrl.template_files:
                         ctrl.template_files.append(rel)
 
+    def _pair_dialog_templates(self) -> None:
+        """`$uibModal.open({templateUrl: 'x.html', controller: 'XCtrl'})` and similar objects outside route
+        tables. When a service opens the dialog, the dialog (template and controller) is migrated with that
+        service. When a view opens it, the template is the controller's view."""
+        m = self.manifest
+        routed = {r.controller for u in m.units.values() for r in u.routes if r.controller}
+        for rel in sorted(self._files):
+            f = self._files[rel]
+            for n in _walk(f.root):
+                if n.type != "object":
+                    continue
+                vals: dict[str, str | None] = {}
+                for pair in n.named_children:
+                    if pair.type == "pair":
+                        vals[_pair_key(f, pair) or ""] = f.string_value(pair.child_by_field_name("value"))
+                if "url" in vals or not vals.get("templateUrl") or not vals.get("controller"):
+                    continue
+                tpl = self._resolve_template(vals["templateUrl"] or "", rel)
+                ctrls = self._units_named((vals["controller"] or "").split(" as ")[0].strip(), {UnitKind.CONTROLLER})
+                if not tpl or len(ctrls) != 1:
+                    continue
+                ctrl, owner_id = ctrls[0], self._owner_of(rel, n.start_byte)
+                owner = m.units.get(owner_id or "")
+                if owner is not None and owner.kind not in VIEW_KINDS and owner.kind != UnitKind.ROUTING:
+                    if ctrl.name in routed or [t for t in ctrl.template_files if t != tpl]:
+                        continue  # the controller has a life of its own
+                    if tpl not in owner.template_files:
+                        owner.template_files.append(tpl)
+                    owner.spans = _dedupe_spans(owner.spans + ctrl.spans)
+                    ctrl.template_files = []
+                    ctrl.inlined = (f"dialog controller opened by {owner.id} with {tpl}; the dialog is migrated "
+                                    "together with that unit")
+                elif tpl not in ctrl.template_files:
+                    ctrl.template_files.append(tpl)
+
     def _build_route_pages(self) -> None:
         """A route that renders a template with no controller or component of its own gets a `page` unit:
         a routed component whose template is that file. Without it the route has nothing to load."""
@@ -784,6 +825,42 @@ class Analyzer:
                 route.page_unit = existing[0].id
                 continue
             route.page_unit = self._new_page(routing, route).id
+        self._inherit_parent_controllers(routing)
+
+    def _inherit_parent_controllers(self, routing: MigrationUnit) -> None:
+        """A ui-router parent state whose template is only a `<ui-view>` but which names a controller: that
+        controller's scope is what its child states' templates bind to. Each child page carries the
+        controller's code, and the parent route renders its children directly."""
+        m = self.manifest
+        by_state = {r.state_name: r for r in routing.routes if r.state_name}
+
+        def parent(r):
+            name = r.parent_state or (r.state_name.rsplit(".", 1)[0] if r.state_name and "." in r.state_name else None)
+            return by_state.get(name) if name else None
+
+        heirs: dict[str, list[str]] = {}
+        for route in routing.routes:
+            page = m.units.get(route.page_unit or "")
+            if page is None or page.kind != UnitKind.PAGE:
+                continue
+            anc = parent(route)
+            while anc is not None:
+                if anc.controller and not anc.template_file:
+                    ctrls = self._units_named(anc.controller, {UnitKind.CONTROLLER})
+                    if len(ctrls) == 1:
+                        page.spans = _dedupe_spans(page.spans + ctrls[0].spans)
+                        page.di_tokens = _dedupe(page.di_tokens + ctrls[0].di_tokens)
+                        heirs.setdefault(ctrls[0].id, []).append(page.id)
+                anc = parent(anc)
+        for cid, pages in sorted(heirs.items()):
+            ctrl = m.units[cid]
+            if ctrl.template_files:
+                continue
+            for r in routing.routes:
+                if r.controller == ctrl.name and not r.template_file:
+                    r.controller = None
+            ctrl.inlined = (f"controller of an abstract parent state; its code is migrated into the child pages "
+                            f"{', '.join(sorted(set(pages)))}")
 
     def _new_page(self, routing: MigrationUnit, route) -> MigrationUnit:
         label = route.state_name or re.sub(r"/:[^/]+", "", route.path or "").strip("/") or "home"
@@ -810,7 +887,9 @@ class Analyzer:
                 if loader.search(src):
                     u.inlined = (f"`{kebab(u.name)}=\"file.html\"` loads a template chosen at runtime; the engine inlines "
                                  "every static use into the template that contains it, so no Angular code is needed")
-        attr = re.compile(r"""=\s*["']\s*'?\s*([\w./-]+\.html)\s*'?\s*["']""")
+        # Any quoted project .html path in the markup: ng-include="'x.html'", include-with-scope="x.html",
+        # ng-click="open('modal.html')" (dialogs opened with a template chosen in the view).
+        attr = re.compile(r"""['"]\s*([\w./-]+\.html)\s*['"]""")
         dynamic = re.compile(r"""ng-include\s*=\s*["'](?!\s*')([^"']+)["']""")
         owned = {t: u.id for u in sorted(m.units.values(), key=lambda u: u.id) for t in u.template_files}
         for u in sorted(m.units.values(), key=lambda u: u.id):
@@ -820,12 +899,57 @@ class Analyzer:
                 html = self._html.get(rel, "")
                 for url in attr.findall(html):
                     inc = self._resolve_template(url, rel)
-                    if not inc or inc in u.template_files or owned.get(inc, u.id) != u.id:
+                    if not inc or inc in u.template_files:
+                        continue
+                    if owned.get(inc, u.id) != u.id:
+                        # Another unit renders this partial: use that unit's element instead of the markup.
+                        u.included_units.setdefault(inc, owned[inc])
                         continue
                     u.template_files.append(inc)
                     queue.append(inc)
                 for expr in dynamic.findall(html):
                     m.warnings.append(f"{u.id}: dynamic ng-include \"{expr.strip()}\" in {rel} cannot be resolved statically")
+
+    def _find_requires(self) -> None:
+        """`require: '^parent'` (or '^^', '?^', arrays of them): the directive talks to an ancestor directive's
+        controller, so it depends on that unit, and the parent's prompt shows what its children call."""
+        m = self.manifest
+        by_name = {u.name: u.id for u in sorted(m.units.values(), key=lambda x: x.id)
+                   if u.kind in (UnitKind.DIRECTIVE, UnitKind.COMPONENT)}
+        req = re.compile(r"""\brequire\s*:\s*(\[[^\]]*\]|(['"])[^'"]*\2|\{[^}]*\})""")
+        for u in sorted(m.units.values(), key=lambda x: x.id):
+            if u.kind not in (UnitKind.DIRECTIVE, UnitKind.COMPONENT):
+                continue
+            src = "\n".join(self._files[sp.file].src[sp.start_byte: sp.end_byte].decode("utf-8", "replace")
+                            for sp in u.spans if sp.file in self._files)
+            for match in req.finditer(src):
+                for name in re.findall(r"""['"][?^]*([A-Za-z_$][\w$]*)['"]""", match.group(1)):
+                    target = by_name.get(name)
+                    if target and target != u.id and target not in u.requires:
+                        u.requires.append(target)
+
+    def _skip_unused_views(self) -> None:
+        """A directive or component that no template in the app uses (by element or attribute) and no route
+        renders does nothing at runtime: it gets no task."""
+        m = self.manifest
+        used = {d for u in m.units.values() for d in u.internal_deps}
+        all_html = "\n".join(self._html.values()) + "\n".join(u.inline_template or "" for u in m.units.values())
+        tags = {t.lower() for t in re.findall(r"<([a-zA-Z][\w-]*)", all_html)}
+        attrs = {a.lower() for a in re.findall(r"[\s\[(]([a-zA-Z][\w-]*)(?=[\s=>/\])])", all_html)}
+        js_text = "\n".join(f.src.decode("utf-8", "replace") for _, f in sorted(self._files.items()))
+        for u in sorted(m.units.values(), key=lambda x: x.id):
+            if u.kind not in (UnitKind.DIRECTIVE, UnitKind.COMPONENT) or u.inlined or u.id in used:
+                continue
+            legacy = kebab(u.name)
+            # Markup built in JavaScript (template functions, $compile strings) counts too.
+            if re.search(rf"<{re.escape(legacy)}(?![\w-])", js_text) or (
+                    "-" in legacy and re.search(rf"(?<![\w-]){re.escape(legacy)}(?![\w-])", js_text)):
+                continue
+            if legacy in tags or legacy in attrs or any(legacy in kebab(c) for c in re.findall(r"[\w-]+", " ".join(
+                    r.component or "" for x in m.units.values() for r in x.routes))):
+                continue
+            u.inlined = "not used by any template or route in the legacy app, so there is nothing to migrate"
+            m.warnings.append(f"{u.id}: not used by any template or route; skipped")
 
     def _attach_events(self, events: list[tuple[str, int, EventUsage]]) -> None:
         m = self.manifest
@@ -891,6 +1015,7 @@ class Analyzer:
             if u.kind == UnitKind.APP_ROOT and ROUTING_ID in m.units:
                 internal.append(ROUTING_ID)
             internal += self._template_usage(u)
+            internal += u.requires + [v for _, v in sorted(u.included_units.items())]
             u.internal_deps = _dedupe(internal)
             u.builtin_deps = _dedupe(builtin)
             u.external_deps = _dedupe(external)

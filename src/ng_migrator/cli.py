@@ -366,8 +366,9 @@ Call `next_task(target_dir)` and act on `kind`:
   headless Chrome (`runtime_check` in the result); console errors, empty pages and routes that do not
   render their component come back as `repair` tasks like compile errors do. A passing build is not
   the finish line: keep calling `next_task` until it returns `done`.
-- `wait`: other workers hold leases. If you started subagents, wait for them. Otherwise call
-  `next_task` again.
+- `wait`: other workers hold leases. If you started subagents, wait for them. If none of your
+  subagents is working on the listed in-flight units (they were leased in an earlier chat, or before
+  your context was summarized), call `reclaim_tasks(target_dir)`, then `next_task` again.
 - `done`: call `status(target_dir)`, summarize the result, and point to `MANUAL_REVIEW.md` if any
   units were stubbed.
 
@@ -383,9 +384,18 @@ Only the coordinator starts subagents; workers never do.
 - Output native standalone Angular 18 only: signals, `inject()`, `input()`/`output()`,
   `@if`/`@for`, OnPush, functional interceptors and guards. No NgModules, no ngUpgrade or hybrid code.
 - Keep the exported symbol names and paths the task gives you; other units import them.
-- Never leave something out silently. If a task's context lacks what you need (a route with no
-  component to load, a template you were not given), say so in `release_task` instead of submitting
-  code that compiles but does not work.
+- Never leave something out silently. Release a task only when the engine failed to give you legacy
+  code the unit needs (a template it renders, a route with nothing to load); say exactly what is
+  missing. These are not reasons to release; handle them and submit:
+  - A dependency marked STUBBED: code against its legacy behaviour and the interface shown; the
+    stub is replaced later.
+  - A legacy global library with no package-map replacement (e.g. `AmCharts`): `declare const
+    AmCharts: any;`, use it as the legacy code does, guard with `typeof AmCharts !== 'undefined'`.
+  - A hard-coded API key or secret: do not copy it; read it from an exported `InjectionToken<string>`
+    with `factory: () => ''` defined in your file, skip the call when it is empty, and mention the
+    token in `public_interface_summary`.
+  - Data, URLs or mappings that are in the legacy code or the task (state names to paths are in the
+    task's route table): port them as they are.
 - `repair` errors marked `runtime error` happened in the browser, not the compiler: read the route,
   message and source line, and fix the behaviour (missing provider, bad template expression, empty view).
 - `public_interface_summary` must be declaration-only TypeScript (no bodies), because dependent

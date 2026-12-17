@@ -110,6 +110,14 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - **Submit-time checks:** a routing unit whose route objects have `path` but no `component`/`loadComponent`/`redirectTo`/`children`/`loadChildren` is rejected (it compiles but Angular rejects the table at startup, NG04014). `@for` `track` expressions with `??` or `?.` are rejected (Angular 18 miscompiles them: `tmp_N_N is not defined`). A `templateUrl` without `html_code` is rejected; a referenced sibling `.scss` without `scss_code` is written empty.
 - **Engine-handled units:** a directive that only loads the HTML file its attribute names (`templateUrl: (el, attrs) => attrs.x`, e.g. `include-with-scope`) gets `inlined` set by the analyzer: its static uses are pasted into the including unit's templates, dependents don't depend on it, and the queue marks it passed without a Copilot task.
 - **Release limit:** a task given back with `release_task` 3 times (`MAX_RELEASES`) is stubbed and logged to `MANUAL_REVIEW.md`, so one unit can't block the queue.
+- **Leases across chats:** a lease belongs to the chat that took it. `start_migration` (resume) frees every lease, `reclaim_tasks` frees them mid-chat, and a `wait` answer names the in-flight units and their expiry. On resume, units stubbed by the release limit get another try.
+- **Context the analyzer supplies (so tasks aren't given back):**
+  - A controller on an abstract ui-router parent state whose template is only a `<ui-view>` is merged into each child page; the parent route renders its children.
+  - A dialog opened by a service (`$uibModal.open({templateUrl, controller})`) is migrated with that service, and its controller gets no task. A dialog opened by a view goes to the controller's templates.
+  - Any quoted `.html` path in markup (`ng-include`, `open('x.html')`) is followed. A partial owned by another unit becomes a dependency (`included_units`), and the prompt names its element.
+  - `require: '^parent'` adds a dependency (`requires`). The parent's prompt shows its children's legacy code, so it can expose the API they call.
+  - Units that use `ui-sref`/`$state` get a state → Angular path table.
+  - Directives and components used by no template, route or JavaScript-built markup get no task.
 - **Resume:** re-running `run` on an existing target re-analyzes, keeps every unit whose inputs (planned path, deps, templates, routes) are unchanged, queues new or changed units, and reopens their tiers.
 - **State:** all run state is in `<target>/.ng-migrator/` (`manifest.json`, `state.json`, `rulebook.md`), so runs can resume. The MCP server reloads state if another process rewrites it.
 
@@ -125,7 +133,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - `ng-migrator mcp`: the stdio MCP server that VS Code launches.
 - `ng-migrator copilot-setup [--workspace DIR | --global [--user-dir DIR]] [--source auto|git|pypi|local] [--git-url URL] [--pin] [--force]`: writes the agent file and both MCP config formats. With `--global` it writes the agent to the VS Code user profile (`<User>/prompts/ng-migrator.agent.md`) and to `~/.copilot/agents/` (`$COPILOT_HOME`; Copilot agent-host sessions don't read the profile's prompts folder) and merges the server into `<User>/mcp.json` (JSONC with comments is backed up to `mcp.json.bak` before rewriting), so the agent is available in every workspace. In `auto` mode it detects the install from `direct_url.json`: a Git install yields `uvx --from git+<url> ng-migrator`, an index install yields `uvx ng-migrator`, and an editable install yields the absolute `.venv` path. Configs generated from a Git or PyPI install are portable and can be committed.
 
-MCP tools: `start_migration` (Stages 1-2 in a background thread) and `setup_status` (long-polls its log), `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `run_build`, `status`.
+MCP tools: `start_migration` (Stages 1-2 in a background thread) and `setup_status` (long-polls its log), `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `reclaim_tasks`, `run_build`, `status`.
 
 ---
 

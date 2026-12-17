@@ -376,7 +376,7 @@ def test_include_loader_directive_is_engine_handled(tmp_path):
                 break
             leased.append(task.unit_id)
             if task.unit_id == "page:iconsPage":
-                assert "paste each partial's markup" in task.instructions and "`include-with-scope`" in task.instructions
+                assert "paste its migrated markup" in task.instructions and "`include-with-scope`" in task.instructions
             await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
         assert "directive:includeWithScope" not in leased
         assert orch.state.results["directive:includeWithScope"].status == UnitStatus.PASSED
@@ -404,3 +404,146 @@ def test_repeatedly_released_task_is_stubbed(tmp_path):
         assert (await orch.next_task()).unit_id != uid  # the queue moves on
 
     asyncio.run(go())
+
+
+def _gaps_app(root: Path) -> Path:
+    """The context gaps that made Copilot give tasks back on blur-admin."""
+    for d in ("tables", "mail", "modals", "charts/bar", "wizard"):
+        (root / "app" / d).mkdir(parents=True, exist_ok=True)
+    (root / "app" / "app.js").write_text("""
+angular.module('demo', ['ui.router', 'ui.bootstrap'])
+  .config(['$stateProvider', function ($stateProvider) {
+    $stateProvider
+      .state('tables', { url: '/tables', abstract: true, template: '<ui-view></ui-view>', controller: 'TablesPageCtrl' })
+      .state('tables.basic', { url: '/basic', templateUrl: 'app/tables/basic.html' })
+      .state('modals', { url: '/modals', templateUrl: 'app/modals/modals.html', controller: 'ModalsPageCtrl' })
+      .state('charts', { url: '/charts', templateUrl: 'app/charts/charts.html' })
+      .state('wizard', { url: '/wizard', templateUrl: 'app/wizard/wizard.html' });
+  }])
+  .controller('TablesPageCtrl', ['$scope', function ($scope) { $scope.rows = [1, 2]; }])
+  .service('composeModal', ['$uibModal', function ($uibModal) {
+    this.open = function () {
+      return $uibModal.open({ templateUrl: 'app/mail/compose.html', controller: 'composeBoxCtrl', controllerAs: 'box' });
+    };
+  }])
+  .controller('composeBoxCtrl', function () { this.subject = ''; })
+  .controller('ModalsPageCtrl', ['$scope', '$uibModal', function ($scope, $uibModal) {
+    $scope.open = function (page) { $uibModal.open({ templateUrl: page }); };
+  }])
+  .controller('BarChartCtrl', ['$scope', function ($scope) { $scope.bars = []; }])
+  .directive('baWizard', function () {
+    return { restrict: 'E', transclude: true, templateUrl: 'app/wizard/ba-wizard.html',
+             controller: function () { this.addTab = function (t) {}; } };
+  })
+  .directive('baWizardStep', function () {
+    return { restrict: 'E', require: '^baWizard', link: function (s, e, a, wizard) { wizard.addTab(s); } };
+  })
+  .directive('panel', function () {
+    return { restrict: 'A', template: function () { return '<div zoom-in>x</div>'; } };
+  })
+  .directive('zoomIn', function () { return { restrict: 'A', link: function () {} }; })
+  .directive('neverUsed', function () { return { restrict: 'E', template: '<p>unused</p>' }; });
+""")
+    (root / "app" / "tables" / "basic.html").write_text('<table><tr ng-repeat="r in rows"><td>{{r}}</td></tr></table>\n')
+    (root / "app" / "mail" / "compose.html").write_text('<input ng-model="box.subject">\n')
+    (root / "app" / "modals" / "modals.html").write_text(
+        """<button ng-click="open('app/modals/basicModal.html')">Open</button>\n"""
+        """<div ng-include="'app/charts/bar/bar.html'"></div>\n""")
+    (root / "app" / "modals" / "basicModal.html").write_text('<div class="modal-body">Hi</div>\n')
+    (root / "app" / "charts" / "charts.html").write_text(
+        """<div panel><div ng-include="'app/charts/bar/bar.html'"></div></div>\n""")
+    (root / "app" / "charts" / "bar" / "bar.html").write_text('<div ng-controller="BarChartCtrl"></div>\n')
+    (root / "app" / "wizard" / "wizard.html").write_text('<ba-wizard><ba-wizard-step>1</ba-wizard-step></ba-wizard>\n')
+    (root / "app" / "wizard" / "ba-wizard.html").write_text('<div ng-transclude></div>\n')
+    return root
+
+
+def test_analyzer_gives_units_the_context_they_need(tmp_path):
+    m = analyze(_gaps_app(tmp_path / "src"))
+    u = m.units
+    # Abstract parent state with a controller: its code goes to the child page, the parent renders children.
+    page = u["page:tablesBasicPage"]
+    assert any(sp.file == "app/app.js" for sp in page.spans) and "$scope" in page.di_tokens
+    assert u["controller:TablesPageCtrl"].inlined
+    tables = next(r for r in u["routing:AppRoutes"].routes if r.state_name == "tables")
+    assert tables.controller is None
+    # A dialog opened by a service is migrated with that service.
+    assert u["service:composeModal"].template_files == ["app/mail/compose.html"]
+    assert u["controller:composeBoxCtrl"].inlined and not u["controller:composeBoxCtrl"].template_files
+    # A dialog template chosen in the view joins the opener's templates.
+    assert "app/modals/basicModal.html" in u["controller:ModalsPageCtrl"].template_files
+    # A partial owned by another unit becomes a dependency on that unit.
+    assert u["page:chartsPage"].included_units == {"app/charts/bar/bar.html": "controller:BarChartCtrl"}
+    assert "controller:BarChartCtrl" in u["page:chartsPage"].internal_deps
+    assert "controller:BarChartCtrl" in u["controller:ModalsPageCtrl"].internal_deps
+    # require: '^baWizard'
+    assert u["directive:baWizardStep"].requires == ["directive:baWizard"]
+    assert "directive:baWizard" in u["directive:baWizardStep"].internal_deps
+    # Unused directives get no task; markup built in JavaScript counts as a use.
+    assert u["directive:neverUsed"].inlined
+    assert not u["directive:zoomIn"].inlined and not u["directive:panel"].inlined
+
+
+def test_prompts_carry_partials_require_contracts_and_state_paths(tmp_path):
+    m = analyze(_gaps_app(tmp_path / "src"))
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(m, target, RULES)
+    parent = orch.render_migrate_prompt(m.units["directive:baWizard"])
+    assert "## Units that require this one" in parent and "wizard.addTab(s)" in parent
+    child = orch.render_migrate_prompt(m.units["directive:baWizardStep"])
+    assert "## Ancestor directives" in child and "inject(" in child
+    charts = orch.render_migrate_prompt(m.units["page:chartsPage"])
+    bar = m.units["controller:BarChartCtrl"]
+    assert "## Partials rendered by other units" in charts and f"<{bar.selector}>" in charts
+    modals = orch.render_migrate_prompt(m.units["controller:ModalsPageCtrl"])
+    assert "ng-template" in modals  # dialog template guidance
+    assert "## Legacy states" not in charts
+    (tmp_path / "src" / "app" / "tables" / "basic.html").write_text('<a ui-sref="modals">m</a>\n')
+    assert "| `modals` | `/modals` |" in orch.render_migrate_prompt(m.units["page:tablesBasicPage"])
+
+
+def test_stale_leases_are_reclaimed(tmp_path):
+    src = _app(tmp_path / "src")
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(src), target, RULES, concurrency=1)
+
+    async def go():
+        first = await orch.next_task()
+        assert first.kind == TaskKind.MIGRATE
+        wait = await orch.next_task()
+        assert wait.kind == TaskKind.WAIT and first.unit_id in wait.message and "reclaim_tasks" in wait.message
+        msg = await orch.reclaim()
+        assert first.unit_id in msg
+        again = await orch.next_task()
+        assert again.unit_id == first.unit_id
+        assert "No active lease" in await orch.release(first.unit_id, first.lease_token)
+        return again
+
+    held = asyncio.run(go())
+    # A new start (resume) also frees leases taken by an earlier chat.
+    orch2 = Orchestrator.initialize(analyze(src), target, RULES, concurrency=1)
+    assert orch2.state.results[held.unit_id].status == UnitStatus.PENDING
+
+
+def test_released_stubs_get_another_try_on_resume(tmp_path):
+    src = _app(tmp_path / "src")
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(src), target, RULES)
+
+    async def go():
+        for _ in range(3):
+            task = await orch.next_task()
+            await orch.release(task.unit_id, task.lease_token, "missing context")
+        return task.unit_id
+
+    uid = asyncio.run(go())
+    assert orch.state.results[uid].status == UnitStatus.STUBBED
+    orch2 = Orchestrator.initialize(analyze(src), target, RULES)
+    r = orch2.state.results[uid]
+    assert r.status == UnitStatus.PENDING and r.releases == 0

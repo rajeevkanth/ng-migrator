@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from .analyzer import EVENT_BUS_ID, kebab, load_manifest, render_unit_source, write_manifest
-from .smoke import RouteResult, SourceMaps, dist_dir, run_smoke
+from .smoke import RouteResult, SourceMaps, _full_paths, dist_dir, run_smoke
 from .compiler_loop import (
     append_manual_review,
     append_unowned_errors,
@@ -115,20 +115,41 @@ TRACK_NULLISH_RE = re.compile(r"@for\s*\([^;)]*;\s*track\s+[^;){]*(?:\?\?|\?\.)[
 def _unit_fingerprint(u: MigrationUnit) -> tuple:
     """What a unit's generated code depends on: if any of this changes, the unit must be regenerated."""
     return (u.target_ts_path, u.class_name, u.selector, sorted(u.internal_deps), list(u.template_files),
-            [r.model_dump() for r in u.routes])
+            [r.model_dump() for r in u.routes], sorted({s.file for s in u.spans}), len(u.spans), list(u.di_tokens),
+            sorted(u.included_units.items()), u.inlined)
 
 
 def _reopen_changed_units(state: RunState, previous: MigrationManifest | None, manifest: MigrationManifest) -> list[str]:
     """On resume, queue units that are new since the last analysis or whose inputs changed, and reopen their
     tiers (and every later tier, whose builds they can affect). Unchanged units keep their results."""
     reopened: list[str] = []
+
+    def required_by(m: MigrationManifest | None) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for u in (m.units.values() if m else []):
+            for parent in u.requires:
+                out.setdefault(parent, []).append(u.id)
+        return {k: sorted(v) for k, v in out.items()}
+
+    old_req, new_req = required_by(previous), required_by(manifest)
+    for r in state.results.values():
+        # Leases belong to the chat that took them; a new start means that chat is gone.
+        if r.status == UnitStatus.LEASED:
+            r.status = UnitStatus.NEEDS_REPAIR if r.lease_kind == "repair" else UnitStatus.PENDING
+            r.lease_token = r.lease_kind = r.leased_at = None
     for uid in sorted(manifest.units):
         old_unit = previous.units.get(uid) if previous else None
         r = state.results.get(uid)
         if r is None:
             state.results[uid] = UnitResult(unit_id=uid)
             reopened.append(uid)
-        elif old_unit is not None and _unit_fingerprint(old_unit) != _unit_fingerprint(manifest.units[uid]):
+        elif r.status == UnitStatus.STUBBED and r.releases >= MAX_RELEASES:
+            # Stubbed because the task kept being given back: the engine's context or guidance may have
+            # improved since, so it gets another try.
+            r.status, r.repair_attempts, r.releases, r.last_errors = UnitStatus.PENDING, 0, 0, []
+            reopened.append(uid)
+        elif old_unit is not None and (_unit_fingerprint(old_unit) != _unit_fingerprint(manifest.units[uid])
+                                       or old_req.get(uid) != new_req.get(uid)):
             if r.status != UnitStatus.PENDING:
                 r.status, r.repair_attempts, r.last_errors = UnitStatus.PENDING, 0, []
                 r.lease_token = r.lease_kind = r.leased_at = None
@@ -322,6 +343,27 @@ class Orchestrator:
                 r.status = UnitStatus.NEEDS_REPAIR if r.lease_kind == "repair" else UnitStatus.PENDING
                 r.lease_token = r.lease_kind = r.leased_at = None
 
+    def _in_flight(self) -> str:
+        now = time.time()
+        rows = []
+        for r in sorted(self._leased(), key=lambda x: x.unit_id):
+            age = int((now - (r.leased_at or now)) // 60)
+            left = max(0, int((LEASE_TTL_S - (now - (r.leased_at or now))) // 60))
+            rows.append(f"{r.unit_id} (leased {age} min ago, expires in {left} min)")
+        return (" In flight: " + "; ".join(rows) + ". If none of your subagents is working on these (they were "
+                "leased in an earlier chat, or before your context was summarized), call reclaim_tasks.") if rows else ""
+
+    async def reclaim(self) -> str:
+        """Return every leased task to the queue (their holders are gone)."""
+        async with self.lock:
+            leased = self._leased()
+            for r in leased:
+                r.status = UnitStatus.NEEDS_REPAIR if r.lease_kind == "repair" else UnitStatus.PENDING
+                r.lease_token = r.lease_kind = r.leased_at = None
+            self.save()
+            ids = ", ".join(sorted(r.unit_id for r in leased))
+            return f"Reclaimed {len(leased)} task(s){': ' + ids if ids else ''}. Call next_task."
+
     def _lease(self, uid: str, kind: str) -> str:
         r = self.state.results[uid]
         r.status = UnitStatus.LEASED
@@ -352,7 +394,7 @@ class Orchestrator:
         )
         if repairs:
             if in_flight >= self.state.concurrency:
-                return WorkTask(kind=TaskKind.WAIT, tier=tier.index, message="Concurrency limit reached; finish an in-flight task first.")
+                return WorkTask(kind=TaskKind.WAIT, tier=tier.index, message="Concurrency limit reached; finish an in-flight task first." + self._in_flight())
             uid = repairs[0]
             token = self._lease(uid, "repair")
             unit = self.manifest.units[uid]
@@ -380,7 +422,7 @@ class Orchestrator:
                     self.save()
                     continue
                 if in_flight >= self.state.concurrency:
-                    return WorkTask(kind=TaskKind.WAIT, tier=tier.index, wave=w, message="Concurrency limit reached.")
+                    return WorkTask(kind=TaskKind.WAIT, tier=tier.index, wave=w, message="Concurrency limit reached." + self._in_flight())
                 token = self._lease(uid, "migrate")
                 unit = self.manifest.units[uid]
                 return WorkTask(
@@ -390,10 +432,10 @@ class Orchestrator:
             if any(self.state.results[u].status == UnitStatus.LEASED for u in wave):
                 return WorkTask(
                     kind=TaskKind.WAIT, tier=tier.index, wave=w,
-                    message=f"Wave {w} of tier {tier.index} has tasks in flight; later waves depend on them.",
+                    message=f"Wave {w} of tier {tier.index} has tasks in flight; later waves depend on them." + self._in_flight(),
                 )
         if self._leased():
-            return WorkTask(kind=TaskKind.WAIT, tier=tier.index, message="Waiting for in-flight tasks before the tier build.")
+            return WorkTask(kind=TaskKind.WAIT, tier=tier.index, message="Waiting for in-flight tasks before the tier build." + self._in_flight())
         return WorkTask(
             kind=TaskKind.BUILD, tier=tier.index,
             message=f"All units of tier {tier.index} ({tier.label}) are written. Call run_build.",
@@ -448,7 +490,8 @@ class Orchestrator:
             extra = f", selector `{dep.selector}`" if dep.selector and dep.kind != UnitKind.FILTER else ""
             if dep.kind == UnitKind.FILTER:
                 extra = f", pipe name `{dep.selector}`"
-            status = " (STUBBED: placeholder implementation)" if res and res.status == UnitStatus.STUBBED else ""
+            status = (" (STUBBED: a placeholder for now, replaced later. Code against its legacy behaviour and this "
+                      "interface; it is not a reason to release)") if res and res.status == UnitStatus.STUBBED else ""
             blocks.append(
                 f"### {dep.id}{status}\nImport `{what}` from `'{imp}'`{extra}. Legacy name: `{dep.name}`.\n"
                 f"```ts\n{summary.strip()}\n```"
@@ -467,9 +510,13 @@ class Orchestrator:
             loaders = [u for u in self.manifest.units.values() if u.inlined]
             names = ", ".join(f"`{kebab(u.name)}`" for u in loaders)
             out.append(
-                "Templates after the first are partials that the legacy markup pulls in at runtime (`ng-include`"
-                + (f", {names}" if names else "") + "). Angular has no runtime template loading: paste each "
-                "partial's markup (migrated) where it is included, or make a child component only if it repeats."
+                "Templates after the first are loaded at runtime by the legacy code. Angular has no runtime "
+                "template loading. A partial included in the markup (`ng-include`"
+                + (f", {names}" if names else "") + "): paste its migrated markup where it is included, or make a "
+                "child component only if it repeats. A dialog template (opened with `$uibModal.open`, or "
+                "passed to a function such as `open('x.html')`): make it an `<ng-template>` in this view, or a "
+                "small standalone component in this file, and open it with the package-map replacement for "
+                "`$uibModal`."
             )
         return out
 
@@ -509,6 +556,38 @@ class Orchestrator:
                 "Do not re-implement them.",
                 *deps,
             ]
+        if unit.included_units:
+            rows = []
+            for rel, uid in sorted(unit.included_units.items()):
+                dep = self.manifest.units[uid]
+                rows.append(f"- `{rel}` is the view of `{dep.class_name}` (`{uid}`): put `<{dep.selector}></{dep.selector}>` "
+                            "where the legacy markup includes it, and add the class to `imports`.")
+            parts += ["## Partials rendered by other units", "\n".join(rows)]
+        if unit.requires:
+            rows = [f"- `{self.manifest.units[r].class_name}` (legacy `{self.manifest.units[r].name}`, listed above)"
+                    for r in unit.requires]
+            parts += [
+                "## Ancestor directives (`require: '^...'`)",
+                "This unit talks to the controller of an ancestor directive. In Angular, get the ancestor's "
+                "instance with `inject(TheClass)` (add `{ optional: true }` for `?^`): the element injector finds it "
+                "when this element sits inside the ancestor's template or projected content. Call the public "
+                "API shown in its interface; do not redefine it.\n" + "\n".join(rows),
+            ]
+        children = [u for u in sorted(self.manifest.units.values(), key=lambda x: x.id) if unit.id in u.requires]
+        if children:
+            blocks = [f"### {c.id} (`{c.class_name}`)\n```js\n{render_unit_source(self.source_root, c).strip()}\n```"
+                      for c in children]
+            parts += [
+                "## Units that require this one",
+                "These directives require this unit as an ancestor (`require: '^" + unit.name + "'`) and call its "
+                "controller API, shown in their legacy code below. They are migrated after you and will "
+                f"`inject({unit.class_name})`: expose every member they use as a public method or signal, and "
+                "list it in `public_interface_summary`. The legacy names may start with `$`; keep the "
+                "behaviour, and use readable names if `$` is awkward.",
+                *blocks,
+            ]
+        if unit.kind != UnitKind.ROUTING and self._uses_states(unit):
+            parts += ["## Legacy states and their Angular paths", self._state_paths()]
         if unit.events:
             uses = sorted({f"`{e.verb}('{e.name}')`" for e in unit.events})
             parts += [
@@ -552,6 +631,25 @@ class Orchestrator:
         if self._library:
             parts += ["## Library replacements (package-map.json)", "\n".join(f"- `{k}` -> {v}" for k, v in sorted(self._library.items()))]
         return "\n\n".join(parts)
+
+    def _uses_states(self, unit: MigrationUnit) -> bool:
+        text = render_unit_source(self.source_root, unit) + "".join(
+            (self.source_root / t).read_text(encoding="utf-8", errors="replace")
+            for t in unit.template_files if (self.source_root / t).exists())
+        return bool(re.search(r"ui-sref|\$state\b|stateRef|sidebarMeta|\$stateProvider", text))
+
+    def _state_paths(self) -> str:
+        routing = self.manifest.units.get("routing:AppRoutes")
+        if routing is None:
+            return "(no routes)"
+        paths = _full_paths(routing)
+        rows = ["| legacy state | Angular path |", "|---|---|"]
+        rows += [f"| `{r.state_name}` | `{paths[id(r)]}` |" for r in routing.routes if r.state_name]
+        rows.append("Links: `ui-sref=\"state\"` becomes `routerLink=\"/path\"`; `$state.go('state')` becomes "
+                    "`router.navigateByUrl('/path')`; `$state.includes('state')` becomes "
+                    "`router.isActive('/path', {paths: 'subset', queryParams: 'ignored', fragment: 'ignored', "
+                    "matrixParams: 'ignored'})`.")
+        return "\n".join(rows)
 
     def _routes_table(self, unit: MigrationUnit) -> str:
         rows = ["| legacy path/state | renders | Angular component | import from |", "|---|---|---|---|"]

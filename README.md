@@ -48,7 +48,7 @@ That writes three files into the workspace:
 
 | Option | Effect |
 |---|---|
-| `--global` | Install once for every workspace: the agent goes to your VS Code user profile (`prompts/ng-migrator.agent.md`) and the server is merged into the user `mcp.json`. Nothing is written to the workspace. `--user-dir` points at another profile, such as VS Code Insiders. |
+| `--global` | Install once for every workspace: the agent goes to your VS Code user profile (`prompts/ng-migrator.agent.md`, read by classic Copilot Chat) and to `~/.copilot/agents/` (read by Copilot agent-host sessions, `$COPILOT_HOME` if set), and the server is merged into the user `mcp.json`. Nothing is written to the workspace. `--user-dir` points at another profile, such as VS Code Insiders. |
 | `--pin` | Pin to the exact commit you ran (reproducible; update by re-running with `--pin`) |
 | `--source git --git-url URL` | Point at a specific repository or fork |
 | `--source pypi` | Use `uvx ng-migrator`, once the package is published to PyPI |

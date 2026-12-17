@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 import shutil
 
+import pytest
 from typer.testing import CliRunner
 
 from ng_migrator.cli import app, merge_mcp_config
 
 GIT = "https://github.com/example/ng-migrator"
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _copilot_home(tmp_path, monkeypatch):
+    """Keep --global from touching the real ~/.copilot."""
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilot-home"))
 
 
 def _setup(*args: str):
@@ -32,6 +39,8 @@ def test_global_mode_writes_user_profile_only(tmp_path):
     _setup("--global", "--user-dir", str(profile), "--workspace", str(ws))
     agent = (profile / "prompts/ng-migrator.agent.md").read_text()
     assert "name: ng-migrator" in agent and f"git+{GIT}" in agent
+    # Copilot agent-host sessions read user agents from ~/.copilot/agents, not the profile.
+    assert (tmp_path / "copilot-home/agents/ng-migrator.agent.md").read_text() == agent
     server = json.loads((profile / "mcp.json").read_text())["servers"]["ng-migrator"]
     assert server["args"] == ["--from", f"git+{GIT}", "ng-migrator", "mcp"]
     assert server["command"] == (shutil.which("uvx") or "uvx")

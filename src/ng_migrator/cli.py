@@ -394,6 +394,11 @@ Only the coordinator starts subagents; workers never do.
 """
 
 
+def copilot_home() -> Path:
+    """Copilot's own config folder (agent-host sessions read user agents from <it>/agents)."""
+    return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot").expanduser()
+
+
 def vscode_user_dir() -> Path:
     """VS Code (stable) user profile directory for this OS."""
     if sys.platform == "darwin":
@@ -480,19 +485,22 @@ def copilot_setup(
         if resolved:
             editor = {**editor, "command": resolved}
         profile = (user_dir or vscode_user_dir()).expanduser().resolve()
-        agent_path = profile / "prompts" / "ng-migrator.agent.md"
+        # Classic Copilot Chat reads user agents from the profile's prompts/ folder; Copilot agent-host
+        # sessions ("Copilot · Interactive") read them from ~/.copilot/agents instead. Write both.
+        agent_paths = [profile / "prompts" / "ng-migrator.agent.md", copilot_home() / "agents" / "ng-migrator.agent.md"]
         mcp_targets = [(profile / "mcp.json", "servers", editor)]
     else:
         ws = workspace.resolve()
-        agent_path = ws / ".github" / "agents" / "ng-migrator.agent.md"
+        agent_paths = [ws / ".github" / "agents" / "ng-migrator.agent.md"]
         mcp_targets = [(ws / ".mcp.json", "mcpServers", portable), (ws / ".vscode" / "mcp.json", "servers", editor)]
 
-    if agent_path.exists() and not force:
-        console.print(f"[yellow]exists, skipped (use --force)[/] {agent_path}")
-    else:
-        agent_path.parent.mkdir(parents=True, exist_ok=True)
-        agent_path.write_text(agent)
-        console.print(f"wrote    {agent_path}")
+    for agent_path in agent_paths:
+        if agent_path.exists() and not force:
+            console.print(f"[yellow]exists, skipped (use --force)[/] {agent_path}")
+        else:
+            agent_path.parent.mkdir(parents=True, exist_ok=True)
+            agent_path.write_text(agent)
+            console.print(f"wrote    {agent_path}")
     for path, key, entry in mcp_targets:
         backup = merge_mcp_config(path, key, entry)
         console.print(f"wrote    {path}")

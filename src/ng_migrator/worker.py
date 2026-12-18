@@ -115,6 +115,17 @@ KIND_GUIDE = {
 }
 
 
+PORTED_GUIDE = (
+    "This file is EXISTING ANGULAR code (Angular 2+, from the hybrid app's Angular side), not AngularJS. Port it "
+    "with as few changes as possible: keep every export, class name, method name, parameter list, return type "
+    "(a method returning a Promise still returns a Promise), HTTP endpoint and the logic. Make it compile under "
+    "Angular 18 strict TypeScript: add parameter and property types (noImplicitAny, strictPropertyInitialization), "
+    "replace APIs removed since the old version (`toPromise()` -> `firstValueFrom`, `@angular/http` -> HttpClient), "
+    "keep `@Injectable({ providedIn: 'root' })`. Its relative imports are other files of the old Angular app, "
+    "already placed at the same relative paths (see Dependency interfaces): keep those import paths."
+)
+MAX_SUMMARY_CHARS = 6000
+
 MAX_REOPENS = 2  # agent-requested fixes per unit (reopen_unit)
 REOPEN_PREFIX = "reopened by the agent: "
 PARITY_ROUNDS = 1  # parity repair tasks per unit; what remains is listed in PARITY.md
@@ -127,7 +138,7 @@ def _unit_fingerprint(u: MigrationUnit) -> tuple:
     """What a unit's generated code depends on: if any of this changes, the unit must be regenerated."""
     return (u.target_ts_path, u.class_name, u.selector, sorted(u.internal_deps), list(u.template_files),
             [r.model_dump() for r in u.routes], sorted({s.file for s in u.spans}), len(u.spans), list(u.di_tokens),
-            sorted(u.included_units.items()), u.inlined)
+            sorted(u.included_units.items()), u.inlined, u.ported_from, u.ported_copy)
 
 
 def _reopen_changed_units(state: RunState, previous: MigrationManifest | None, manifest: MigrationManifest) -> list[str]:
@@ -450,6 +461,9 @@ class Orchestrator:
                 if uid == EVENT_BUS_ID:
                     self._generate_event_bus()
                     continue
+                if self.manifest.units[uid].ported_copy:
+                    self._copy_ported(uid)
+                    continue
                 if self.manifest.units[uid].inlined:
                     r = self.state.results[uid]
                     r.status, r.written_files = UnitStatus.PASSED, []
@@ -493,6 +507,21 @@ class Orchestrator:
         r = self.state.results[EVENT_BUS_ID]
         r.status, r.public_interface_summary = UnitStatus.GENERATED, summary
         r.written_files = [unit.target_ts_path]
+
+    def _ported_source(self, unit: MigrationUnit) -> str:
+        path = self.source_root / (unit.ported_from or "")
+        return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+
+    def _copy_ported(self, uid: str) -> None:
+        """A types-only file of the hybrid app's Angular code: copied as is (the build still checks it)."""
+        unit = self.manifest.units[uid]
+        code = self._ported_source(unit)
+        self._write(unit.target_ts_path, code)
+        r = self.state.results[uid]
+        r.status, r.written_files = UnitStatus.GENERATED, [unit.target_ts_path]
+        r.public_interface_summary = code[:MAX_SUMMARY_CHARS]
+        r.last_errors = [f"copied by the engine from {unit.ported_from} (types only)"]
+        self.save()
 
     async def reopen(self, unit_id: str, reason: str) -> str:
         """The agent found a defect in a unit it (or another subagent) already submitted: queue a repair task
@@ -612,7 +641,7 @@ class Orchestrator:
                     f"- Template: return html_code; it is written to `{_sibling(unit.target_ts_path, '.html')}` "
                     f"(templateUrl `./{PurePosixPath(_sibling(unit.target_ts_path, '.html')).name}`)."
                 )
-        lines.append(f"- Approach: {KIND_GUIDE[unit.kind]}")
+        lines.append(f"- Approach: {PORTED_GUIDE if unit.ported_from else KIND_GUIDE[unit.kind]}")
         if unit.attribute_component and unit.host_tag:
             attr = unit.selector.strip("[]") if unit.selector else ""
             lines.append(
@@ -637,7 +666,11 @@ class Orchestrator:
 
     def _context_sections(self, unit: MigrationUnit) -> str:
         parts = ["## Target", self._target_section(unit)]
-        parts += ["## Legacy source", f"```js\n{render_unit_source(self.source_root, unit).strip()}\n```"]
+        if unit.ported_from:
+            parts += [f"## Existing Angular source (`{unit.ported_from}`): port this file",
+                      f"```ts\n{self._ported_source(unit).strip()}\n```"]
+        else:
+            parts += ["## Legacy source", f"```js\n{render_unit_source(self.source_root, unit).strip()}\n```"]
         templates = self._templates(unit)
         if templates:
             parts += ["## Legacy templates", *templates]
@@ -1162,7 +1195,12 @@ class Orchestrator:
                     (self.target / rel).unlink(missing_ok=True)
             else:
                 keep.append(rel)
-        self._write(unit.target_ts_path, render_stub(unit, broken_ts))
+        original = self._ported_source(unit) if unit.ported_from else ""
+        if original:  # the old Angular code still works: keep it, unchecked, rather than an empty placeholder
+            self._write(unit.target_ts_path, "// TODO(ng-migrator): not ported to strict Angular 18 (see MANUAL_REVIEW.md); "
+                        "this is the original code, unchecked.\n// @ts-nocheck\n" + original)
+        else:
+            self._write(unit.target_ts_path, render_stub(unit, broken_ts))
         spec = _sibling(unit.target_ts_path, ".spec.ts")
         self._write(spec, render_stub_spec(unit))
         legacy = sorted({s.file for s in unit.spans} | set(unit.template_files))
@@ -1171,7 +1209,8 @@ class Orchestrator:
         r.status = UnitStatus.STUBBED
         r.written_files = sorted(set(keep) | {spec})
         if not r.public_interface_summary or unit.kind in (UnitKind.SERVICE, UnitKind.FACTORY, UnitKind.PROVIDER):
-            r.public_interface_summary = f"// import from '{unit.target_ts_path}'\n// STUB\n" + render_stub(unit, broken_ts).split("\n", 3)[-1]
+            r.public_interface_summary = (original[:MAX_SUMMARY_CHARS] if original else
+                                          f"// import from '{unit.target_ts_path}'\n// STUB\n" + render_stub(unit, broken_ts).split("\n", 3)[-1])
 
     # ------------------------------------------------------------------ #
     # Status

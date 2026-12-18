@@ -32,6 +32,7 @@ from .models import MigrationManifest, MigrationUnit, UnitKind
 SETTLE_TIMEOUT_S = 20  # longest wait for a route's component to appear
 MIN_WAIT_S = 2.0  # always wait this long, so errors from bootstrap and first render are seen
 PARALLEL = 4
+CDP_TIMEOUT_S = 60  # longest wait for one DevTools command: a page that stops answering must not hang the check
 
 
 def find_chrome() -> str | None:
@@ -87,6 +88,7 @@ class RouteResult:
     empty: bool = False
     stub: bool = False
     note: str = ""
+    dialogs: list[str] = field(default_factory=list)  # alert/confirm/prompt texts (accepted automatically)
 
     @property
     def ok(self) -> bool:
@@ -201,6 +203,7 @@ class Chrome:
         self.next_id = 0
         self.pending: dict[int, asyncio.Future] = {}
         self.listeners: dict[str, list] = {}  # sessionId -> callbacks
+        self.dialogs: dict[str, list[str]] = {}  # sessionId -> dialog texts seen (alert, confirm, beforeunload)
 
     async def __aenter__(self) -> "Chrome":
         self.loop = asyncio.get_running_loop()
@@ -271,18 +274,38 @@ class Chrome:
                 else:
                     fut.set_result(msg.get("result", {}))
         else:
-            for cb in self.listeners.get(msg.get("sessionId", ""), []):
+            session = msg.get("sessionId", "")
+            if msg.get("method") == "Page.javascriptDialogOpening" and session:
+                # An open alert/confirm blocks the page's script, so every later command on it would wait
+                # forever: accept it (as a user clicking OK would) and remember what it said.
+                params = msg.get("params", {})
+                self.dialogs.setdefault(session, []).append(f"{params.get('type', 'dialog')}: {params.get('message', '')}")
+                self.loop.create_task(self._accept_dialog(session))
+            for cb in self.listeners.get(session, []):
                 cb(msg.get("method", ""), msg.get("params", {}))
 
-    async def send(self, method: str, params: dict | None = None, session: str | None = None) -> dict:
+    async def _accept_dialog(self, session: str) -> None:
+        try:
+            await self.send("Page.handleJavaScriptDialog", {"accept": True}, session=session, timeout=10)
+        except Exception:
+            pass
+
+    async def send(self, method: str, params: dict | None = None, session: str | None = None,
+                   timeout: float = CDP_TIMEOUT_S) -> dict:
         self.next_id += 1
-        msg = {"id": self.next_id, "method": method, "params": params or {}}
+        msg_id = self.next_id
+        msg = {"id": msg_id, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
         fut = self.loop.create_future()
-        self.pending[self.next_id] = fut
+        self.pending[msg_id] = fut
         self.writer.write(json.dumps(msg).encode() + b"\0")
-        return await fut
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self.pending.pop(msg_id, None)
+            raise TimeoutError(f"{method} got no answer in {timeout:.0f} s: the page stopped responding "
+                               "(an endless loop, or a dialog that could not be closed)") from None
 
 
 def _remote_text(obj: dict) -> str:
@@ -332,12 +355,13 @@ async def _check(chrome: Chrome, base_url: str, route: RouteCheck, sem: asyncio.
             result.rendered = state not in ("missing", "loading")
             result.empty = state == "empty"
             result.stub = state == "stub"
-        except Exception as exc:  # Chrome crashed or the protocol failed for this page
+        except Exception as exc:  # Chrome crashed, the protocol failed or the page hung
             result.errors.append(f"runtime check failed: {exc}")
         finally:
             chrome.listeners.pop(session, None)
+            result.dialogs = chrome.dialogs.pop(session, [])
             try:
-                await chrome.send("Target.closeTarget", {"targetId": target})
+                await chrome.send("Target.closeTarget", {"targetId": target}, timeout=10)
             except Exception:
                 pass
         return result
@@ -358,7 +382,11 @@ async def run_smoke(workspace: Path, manifest: MigrationManifest) -> tuple[list[
     with StaticServer(root) as server:
         async with Chrome(chrome) as browser:
             results = await asyncio.gather(*(_check(browser, server.base_url, c, sem) for c in checks))
-    return list(results), f"runtime check: {sum(r.ok for r in results)}/{len(results)} route(s) clean"
+    note = f"runtime check: {sum(r.ok for r in results)}/{len(results)} route(s) clean"
+    dialogs = sorted({f"{r.route.path}: {d}" for r in results for d in r.dialogs})
+    if dialogs:
+        note += f"; dialogs accepted automatically: {'; '.join(dialogs[:5])}{' ...' if len(dialogs) > 5 else ''}"
+    return list(results), note
 
 
 # --------------------------------------------------------------------------- #

@@ -110,6 +110,11 @@ class MigrationUnit(BaseModel):
     # `<aside appX>`), so the DOM matches the legacy app's. host_attrs is the root's attribute text.
     host_tag: str | None = None
     host_attrs: str = ""
+    # Existing Angular (2+) code of a hybrid app (a `downgradeInjectable` service, or a file it or the AngularJS
+    # code imports), relative to the source root. It is ported to Angular 18, not rewritten from AngularJS.
+    ported_from: str | None = None
+    # A ported file that holds only types (interfaces, type aliases, enums): the engine copies it as is.
+    ported_copy: bool = False
 
 
 class Tier(BaseModel):

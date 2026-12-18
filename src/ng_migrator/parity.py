@@ -265,8 +265,9 @@ async def visit_page(chrome: Chrome, url: str, which: str, probes: dict[str, str
         errors.append(f"parity check failed to load the page: {exc}")
     finally:
         chrome.listeners.pop(session, None)
+        chrome.dialogs.pop(session, None)
         try:
-            await chrome.send("Target.closeTarget", {"targetId": target})
+            await chrome.send("Target.closeTarget", {"targetId": target}, timeout=10)
         except Exception:
             pass
     return page
@@ -288,12 +289,15 @@ async def diff_images(chrome: Chrome, a: bytes, b: bytes, boxes: list[dict] | No
         expr = (f"{DIFF_JS}('data:image/png;base64,{base64.b64encode(a).decode()}', "
                 f"'data:image/png;base64,{base64.b64encode(b).decode()}', {json.dumps(boxes or [])}, {threshold})")
         r = await chrome.send("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True},
-                              session=session)
+                              session=session, timeout=180)
         v = r.get("result", {}).get("value") or {}
         return {"changed": float(v.get("changed", 1.0)), "diff": _b64png(v.get("diff", "")),
                 "units": v.get("units") or {}, "crops": {k: _b64png(d) for k, d in (v.get("crops") or {}).items()}}
     finally:
-        await chrome.send("Target.closeTarget", {"targetId": target})
+        try:
+            await chrome.send("Target.closeTarget", {"targetId": target}, timeout=10)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #

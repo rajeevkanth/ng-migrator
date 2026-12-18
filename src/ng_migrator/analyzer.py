@@ -13,6 +13,7 @@ order, so the same source tree always yields the same manifest.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -85,6 +86,14 @@ BASE_TIER = {
     UnitKind.ROUTING: 4,
     UnitKind.APP_ROOT: 4,
 }
+
+# Existing Angular code of a hybrid app is mirrored here (its relative imports keep working).
+PORTED_DIR = "src/app/ported"
+PROJECT_MARKERS = ("angular.json", "package.json")
+PORT_SKIP_DIRS = IGNORED_DIRS | {"bin", "obj", "packages", "wwwroot", "Scripts"}
+TYPE_ONLY_NODES = {"interface_declaration", "type_alias_declaration", "enum_declaration", "import_statement",
+                   "comment", "empty_statement", "ambient_declaration"}
+INJECTABLE_CLASS_RE = re.compile(r"@Injectable\s*\([^)]*\)\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)")
 
 EVENT_BUS_ID = "event_bus:EventBusService"
 ROUTING_ID = "routing:AppRoutes"
@@ -593,6 +602,7 @@ class Analyzer:
         self._unit_files: dict[str, _File] = {}
         self._indexes: dict[str, _FileIndex] = {}
         self._external: dict[str, _File | None] = {}
+        self._import_deps: dict[str, list[str]] = defaultdict(list)  # unit id -> ported units it imports
 
     # ---- scanning -------------------------------------------------------- #
 
@@ -632,6 +642,7 @@ class Analyzer:
                 self._add_utility(f)
 
         self._build_units(self._relocate(registrations))
+        self._port_existing_angular()
         self._attach_events(events)
         self._pair_ng_controller_templates()
         self._pair_dialog_templates()
@@ -693,13 +704,22 @@ class Analyzer:
         if imp is None or not imp[0].startswith("."):
             return None
         spec, exported = imp
+        tf = self._module_file(f, spec)
+        if tf is None:
+            return None
+        tidx = self._index(tf)
+        decl = tidx.decls.get(exported)
+        return (tf, tidx, decl) if decl is not None else None
+
+    def _module_file(self, f: _File, spec: str) -> _File | None:
+        """The source file a relative module specifier in f names."""
+        if not spec.startswith("."):
+            return None
         base = _normrel((PurePosixPath(f.rel).parent / spec).as_posix())
         for cand in (base, base + ".ts", base + ".js", base + "/index.ts", base + "/index.js"):
             tf = self._files.get(cand) or self._outside(cand)
             if tf is not None:
-                tidx = self._index(tf)
-                decl = tidx.decls.get(exported)
-                return (tf, tidx, decl) if decl is not None else None
+                return tf
         return None
 
     def _outside(self, rel: str) -> _File | None:
@@ -719,6 +739,149 @@ class Analyzer:
         idx = self._index(f)
         decl = idx.decls.get(name)
         return (f, idx, decl) if decl is not None else self._import(f, name)
+
+    # ---- existing Angular code (hybrid apps) ---------------------------- #
+
+    def _project_root(self) -> Path:
+        """The web project the source root belongs to (nearest folder with angular.json/package.json)."""
+        for cand in [self.root, *self.root.parents][:5]:
+            if any((cand / marker).is_file() for marker in PROJECT_MARKERS):
+                return cand
+        return self.root
+
+    def _source(self, rel: str) -> _File | None:
+        return self._files.get(rel) or self._outside(rel)
+
+    def _downgraded(self) -> dict[str, tuple[_File, str]]:
+        """`.factory('homeService', downgradeInjectable(HomeService))` anywhere in the project (a hybrid app's
+        Angular services, made injectable in AngularJS): DI token -> (file declaring the class, class name)."""
+        found: dict[str, tuple[_File, str]] = {}
+        for dirpath, dirnames, filenames in os.walk(self._project_root()):
+            dirnames[:] = sorted(d for d in dirnames if d not in PORT_SKIP_DIRS and not d.startswith("."))
+            for name in sorted(filenames):
+                if not name.endswith(".ts") or IGNORED_FILE_RE.search(name):
+                    continue
+                path = Path(dirpath) / name
+                try:
+                    if b"downgradeInjectable" not in path.read_bytes():
+                        continue
+                except OSError:
+                    continue
+                f = self._source(_normrel(os.path.relpath(path, self.root).replace(os.sep, "/")))
+                if f is None:
+                    continue
+                for n in _walk(f.root):
+                    if n.type != "call_expression":
+                        continue
+                    _, verb = _member_parts(f, n.child_by_field_name("function"))
+                    args = _args(n)
+                    if verb not in ("factory", "service") or len(args) != 2 or args[1].type != "call_expression":
+                        continue
+                    token, inner = f.string_value(args[0]), args[1]
+                    if token is None or f.text(inner.child_by_field_name("function")) != "downgradeInjectable":
+                        continue
+                    cargs = _args(inner)
+                    if cargs and cargs[0].type == "identifier":
+                        hit = self._lookup(f, f.text(cargs[0]))
+                        if hit is not None:
+                            found.setdefault(token, (hit[0], f.text(cargs[0])))
+        return found
+
+    @staticmethod
+    def _relative_specs(f: _File) -> list[str]:
+        specs = []
+        for n in f.root.named_children:
+            if n.type in ("import_statement", "export_statement"):
+                spec = f.string_value(n.child_by_field_name("source"))
+                if spec and spec.startswith("."):
+                    specs.append(spec)
+        return specs
+
+    @staticmethod
+    def _types_only(f: _File) -> bool:
+        for n in f.root.named_children:
+            kind = n.type
+            if kind == "export_statement":
+                decl = n.child_by_field_name("declaration")
+                if decl is None:  # export { x } from / export * from
+                    continue
+                kind = decl.type
+            if kind not in TYPE_ONLY_NODES:
+                return False
+        return True
+
+    def _port_existing_angular(self) -> None:
+        """A hybrid app keeps part of its code in Angular already: services exposed to AngularJS with
+        `downgradeInjectable`, and the models/helpers the AngularJS code imports (`../../Angular/Service/x`).
+        Those files, and everything they import, become units: ported to Angular 18 (types-only files are copied),
+        mirrored under PORTED_DIR, so the AngularJS units that inject or import them depend on the real code."""
+        m = self.manifest
+        angularjs = {s.file for u in m.units.values() for s in u.spans}
+        downgraded = self._downgraded()
+
+        def portable(tf: _File | None) -> bool:
+            return tf is not None and tf.rel not in angularjs and b"angular.module" not in tf.src
+
+        seeds = [f for f, _ in downgraded.values()]
+        importers: dict[str, list[str]] = defaultdict(list)  # AngularJS file -> ported files it imports
+        for rel in sorted(angularjs):
+            f = self._files.get(rel)
+            for spec in self._relative_specs(f) if f else []:
+                tf = self._module_file(f, spec)
+                if portable(tf):
+                    seeds.append(tf)
+                    importers[rel].append(tf.rel)
+        files: dict[str, _File] = {}
+        edges: dict[str, list[str]] = {}
+        queue = sorted({f.rel: f for f in seeds if portable(f)}.values(), key=lambda f: f.rel)
+        while queue:
+            f = queue.pop(0)
+            if f.rel in files:
+                continue
+            files[f.rel] = f
+            deps = []
+            for spec in self._relative_specs(f):
+                tf = self._module_file(f, spec)
+                if portable(tf):
+                    deps.append(tf.rel)
+                    queue.append(tf)
+            edges[f.rel] = _dedupe(deps)
+        if not files:
+            return
+        # Anchored at the web project (stable when files are added), so ported files keep their relative layout.
+        common = os.path.commonpath([str(self._project_root())] +
+                                    [os.path.dirname(os.path.normpath(self.root / rel)) for rel in files])
+        tokens = {(f.rel, cls): tok for tok, (f, cls) in sorted(downgraded.items(), reverse=True)}
+        uid_of: dict[str, str] = {}
+        for rel in sorted(files):
+            f = files[rel]
+            target = PORTED_DIR + "/" + os.path.relpath(os.path.normpath(self.root / rel), common).replace(os.sep, "/")
+            if target.endswith(".js"):
+                target = target[:-3] + ".ts"
+            match = INJECTABLE_CLASS_RE.search(f.src.decode("utf-8", "replace"))
+            cls = match.group(1) if match else None
+            if cls:
+                kind, name = UnitKind.SERVICE, tokens.get((rel, cls)) or camel(cls)
+            else:
+                kind, name = UnitKind.UTILITY, PurePosixPath(rel).name.rsplit(".", 1)[0]
+            uid = self._new_id(kind, name)
+            m.units[uid] = MigrationUnit(
+                id=uid, name=name, kind=kind, source_file=rel, spans=[f.span(f.root)], class_name=cls or "",
+                target_ts_path=target, ported_from=rel,
+                ported_copy=not cls and rel.endswith(".ts") and self._types_only(f),
+            )
+            self._unit_files[uid] = f
+            uid_of[rel] = uid
+        for rel, deps in edges.items():
+            self._import_deps[uid_of[rel]] += [uid_of[d] for d in deps]
+        for uid in sorted(m.units):
+            u = m.units[uid]
+            if not u.ported_from:
+                for file in sorted({s.file for s in u.spans}):
+                    self._import_deps[uid] += [uid_of[d] for d in importers.get(file, [])]
+        m.warnings.append(f"hybrid app: {len(files)} existing Angular file(s) are ported "
+                          f"({sum(u.ported_copy for u in m.units.values())} copied as types only), "
+                          f"{len(downgraded)} downgraded service(s)")
 
     def _relocate(self, registrations: list[_Registration]) -> list[_Registration]:
         """Registrations whose name or definition lives in another file:
@@ -1227,6 +1390,7 @@ class Analyzer:
                 for name in self._opened_components(u):
                     internal += [t.id for t in self._units_named(name, {UnitKind.COMPONENT}) if t.id != uid]
             internal += u.requires + [v for _, v in sorted(u.included_units.items())]
+            internal += [d for d in self._import_deps.get(uid, []) if d != uid]
             u.internal_deps = _dedupe(internal)
             u.builtin_deps = _dedupe(builtin)
             u.external_deps = _dedupe(external)
@@ -1304,6 +1468,16 @@ class Analyzer:
             if u.kind in SERVICE_KINDS and any(m.units[d].kind in SERVICE_KINDS for d in u.internal_deps):
                 tier = 2
             u.tier = tier
+        # Ported Angular files go after what they import (a helper may import a service).
+        changed = True
+        while changed:
+            changed = False
+            for uid in sorted(m.units):
+                u = m.units[uid]
+                if u.ported_from:
+                    tier = max([u.tier] + [min(m.units[d].tier, 2) for d in u.internal_deps])
+                    if tier != u.tier:
+                        u.tier, changed = tier, True
         # A unit may only depend on units in the same or an earlier tier.
         for uid in sorted(m.units):
             u = m.units[uid]
@@ -1326,9 +1500,11 @@ class Analyzer:
     # ---- target planning ------------------------------------------------ #
 
     def _plan_targets(self) -> None:
-        used: set[str] = set()
+        used: set[str] = {u.target_ts_path for u in self.manifest.units.values() if u.ported_from}
         for uid in sorted(self.manifest.units):
             u = self.manifest.units[uid]
+            if u.ported_from:  # planned when found: the mirrored path and the existing class name
+                continue
             path, cls, selector = _plan(u)
             stem, ext = path[: -len(".ts")], ".ts"
             i = 2

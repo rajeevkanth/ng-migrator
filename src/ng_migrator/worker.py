@@ -115,6 +115,8 @@ KIND_GUIDE = {
 }
 
 
+MAX_REOPENS = 2  # agent-requested fixes per unit (reopen_unit)
+REOPEN_PREFIX = "reopened by the agent: "
 PARITY_ROUNDS = 1  # parity repair tasks per unit; what remains is listed in PARITY.md
 MAX_RELEASES = 3  # a task given back this many times is stubbed instead of reissued
 
@@ -492,6 +494,31 @@ class Orchestrator:
         r.status, r.public_interface_summary = UnitStatus.GENERATED, summary
         r.written_files = [unit.target_ts_path]
 
+    async def reopen(self, unit_id: str, reason: str) -> str:
+        """The agent found a defect in a unit it (or another subagent) already submitted: queue a repair task
+        for it with the reason, served before new work. Limited to MAX_REOPENS per unit."""
+        async with self.lock:
+            r = self.state.results.get(unit_id)
+            if r is None:
+                return f"Unknown unit {unit_id}."
+            if r.status == UnitStatus.LEASED:
+                return f"{unit_id} is leased: submit the fix with its lease_token instead."
+            if r.status in (UnitStatus.PENDING, UnitStatus.NEEDS_REPAIR):
+                return f"{unit_id} is already queued ({r.status.value}); next_task will hand it out."
+            if r.reopens >= MAX_REOPENS:
+                return (f"{unit_id} was already reopened {r.reopens} times; leave it and describe the defect to the "
+                        "user (it is not reopened again).")
+            if not reason.strip():
+                return "Give the reason: the defect and where it is, so the repair task can say what to fix."
+            r.reopens += 1
+            r.status = UnitStatus.NEEDS_REPAIR
+            r.last_errors = [REOPEN_PREFIX + reason.strip()[:2000]]
+            if self._current_tier() is None and self.state.completed_tiers:  # finished run: build again at the end
+                self.state.completed_tiers.remove(max(self.state.completed_tiers))
+            self.state.build_history.append(f"{unit_id} reopened by the agent: {reason.strip()[:120]}")
+            self.save()
+            return f"{unit_id} reopened ({r.reopens}/{MAX_REOPENS}). Call next_task: its repair task comes first."
+
     async def release(self, unit_id: str, lease_token: str, reason: str = "") -> str:
         async with self.lock:
             r = self.state.results.get(unit_id)
@@ -760,6 +787,16 @@ class Orchestrator:
                 lang = "html" if rel.endswith(".html") else "scss" if rel.endswith(".scss") else "ts"
                 files.append(f"### {rel}\n```{lang}\n{content.rstrip()}\n```")
         errors = "\n".join(r.last_errors) or "(no errors recorded)"
+        if r.last_errors and all(e.startswith(REOPEN_PREFIX) for e in r.last_errors):
+            return (
+                f"# Fix `{unit.id}`: a defect reported during the migration\n\n"
+                "This unit was already submitted; the agent reopened it to fix a defect it found. Fix exactly "
+                "that, keep everything else as it is, and call `submit_artifact` with the complete artifact "
+                "(all fields, not a diff). Keep the planned file path, exported name and selector.\n\n"
+                f"## Defect\n```text\n{errors[len(REOPEN_PREFIX):] if len(r.last_errors) == 1 else errors}\n```\n\n"
+                "## Current files\n" + "\n\n".join(files)
+                + "\n\n# Original migration context\n\n" + self._context_sections(unit)
+            )
         if r.last_errors and all(e.startswith("parity") for e in r.last_errors):
             return (
                 f"# Match the legacy app: `{unit.id}`\n\n"
@@ -890,6 +927,9 @@ class Orchestrator:
             if r.status != UnitStatus.LEASED or r.lease_token != lease_token:
                 raise ValueError(
                     f"{unit_id} is not leased with token {lease_token} (status {r.status.value}). Call next_task again."
+                    + (" To fix a defect in a unit that was already submitted, call reopen_unit(unit_id, reason) "
+                       "and then take the repair task next_task hands out."
+                       if r.status in (UnitStatus.GENERATED, UnitStatus.PASSED, UnitStatus.STUBBED) else "")
                 )
             ts_code = _strip_fences(artifact.ts_code)
             if not ts_code.strip():

@@ -648,3 +648,25 @@ async def test_run_build_runs_in_the_background_and_is_polled(tmp_path, monkeypa
     gate.set()
     assert json.loads(await mcp_server.run_build(str(target))) == {"ok": True, "tier": 4}
     assert not mcp_server._builds
+
+
+async def test_agent_can_reopen_a_submitted_unit(tmp_path):
+    from ng_migrator.worker import MAX_REOPENS
+
+    m = analyze(_gaps_app(tmp_path / "src"))
+    orch = Orchestrator.initialize(m, tmp_path / "out", RULES)
+    task = await orch.next_task()
+    uid = task.unit_id
+    await orch.submit(uid, task.lease_token, _artifact(orch, uid))
+    with pytest.raises(ValueError, match="reopen_unit"):
+        await orch.submit(uid, task.lease_token, _artifact(orch, uid))
+    assert "reopened (1/" in await orch.reopen(uid, "the error page ignores HTTP 404 details")
+    assert orch.state.results[uid].status == UnitStatus.NEEDS_REPAIR
+    again = await orch.next_task()
+    assert again.unit_id == uid and again.kind == TaskKind.REPAIR
+    assert "a defect reported during the migration" in again.instructions
+    assert "ignores HTTP 404 details" in again.instructions
+    assert "is leased" in await orch.reopen(uid, "x")  # the repair task is out: submit with its lease
+    orch.state.results[uid].reopens = MAX_REOPENS
+    orch.state.results[uid].status = UnitStatus.GENERATED
+    assert "not reopened again" in await orch.reopen(uid, "again")

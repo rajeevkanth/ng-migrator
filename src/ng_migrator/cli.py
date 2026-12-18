@@ -385,6 +385,11 @@ Call `next_task(target_dir)` and act on `kind`:
   If it returns `ok: false`, fix the problem and submit again with the same lease. If you truly
   cannot do the unit, call `release_task` with a reason; a task released 3 times is replaced with a
   compiling stub and listed in MANUAL_REVIEW.md, so prefer submitting your best faithful attempt.
+- Found a defect in a unit that was already submitted (yours or another subagent's)? Do not edit its
+  files and do not resubmit it (its lease is gone). Call `reopen_unit(target_dir, unit_id, reason)`
+  with the defect and where it is; next_task then hands it out first as a repair task. Then carry on.
+- Keep going until `next_task` returns `done`: a long run is normal. Never stop because many units
+  remain, and do not stop to report progress; report in one line and continue.
 - `build`: call `run_build(target_dir)`. The build and its checks run in the background: if the answer
   has `"state": "running"`, tell the user the `step` and call `run_build` again (it resumes waiting; it
   never starts a second build). The last tier's checks take several minutes, so expect many such

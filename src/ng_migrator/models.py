@@ -218,6 +218,7 @@ class UnitResult(BaseModel):
     repair_attempts: int = 0
     releases: int = 0  # times an agent gave the task back without submitting
     parity_rounds: int = 0  # repair tasks queued because the unit differs from the legacy app
+    reopens: int = 0  # times the agent reopened the unit (reopen_unit) to fix a defect it found
     last_errors: list[str] = Field(default_factory=list)
     lease_token: str | None = None
     lease_kind: str | None = None  # "migrate" | "repair"

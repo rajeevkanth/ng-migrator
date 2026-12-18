@@ -12,6 +12,7 @@ get_rulebook(target_dir)            The sanitized Angular 18 rulebook (load once
 next_task(target_dir)               migrate | repair | build | wait | done.
 submit_artifact(...)                Hand back generated code for a leased unit.
 release_task(...)                   Give a lease back without submitting.
+reopen_unit(target_dir, unit_id, r)  Queue a repair for an already submitted unit with a defect.
 run_build(target_dir)               Tier build + checks in the background; answers within ~45 s (poll while running).
 status(target_dir)                  Progress per tier.
 """
@@ -191,6 +192,17 @@ async def reclaim_tasks(target_dir: str) -> str:
     tasks that none of your subagents is working on, e.g. leased in an earlier chat or before your context
     was summarized. Never call it while your own subagents are still working: their submits would fail."""
     return await _orch(target_dir).reclaim()
+
+
+@server.tool()
+async def reopen_unit(target_dir: str, unit_id: str, reason: str) -> str:
+    """Reopen a unit that was already submitted because you found a defect in it (submit_artifact refuses a
+    unit you no longer lease). `reason`: the defect and where it is. The unit becomes a repair task that
+    next_task hands out first; at most 2 reopens per unit. Not while a build is running."""
+    job = _builds.get(_key(target_dir))
+    if job is not None and not job.task.done():
+        return "A build is running: call run_build until it finishes, then reopen the unit."
+    return await _orch(target_dir).reopen(unit_id, reason)
 
 
 @server.tool()

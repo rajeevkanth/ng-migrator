@@ -106,6 +106,10 @@ class MigrationUnit(BaseModel):
     # An attribute directive that renders a template around its element's content (transclude): it becomes
     # a component with an attribute selector and <ng-content>, and the host keeps its own classes.
     attribute_component: bool = False
+    # `replace: true` with a static template: the legacy template's root element is the host (users write
+    # `<aside appX>`), so the DOM matches the legacy app's. host_attrs is the root's attribute text.
+    host_tag: str | None = None
+    host_attrs: str = ""
 
 
 class Tier(BaseModel):

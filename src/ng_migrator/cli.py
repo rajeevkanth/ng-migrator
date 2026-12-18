@@ -255,10 +255,10 @@ def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target
     path = write_report(target, results, note, LegacyAssets.load(target))
     console.print(note)
     if results:
-        table = Table("Route", "Screen differs", "Legacy text found", "Differences")
+        table = Table("Route", "Page differs (worst viewport)", "Legacy text found", "Differences")
         for r in results:
             n = len([f for f in r.findings if f.actionable])
-            table.add_row(r.route.path, f"{r.changed:.0%}", f"{r.text_match:.0%}", str(n))
+            table.add_row(r.route.path, f"{max(r.changed.values(), default=0):.0%}", f"{r.text_match:.0%}", str(n))
         console.print(table)
     console.print(f"Report: {path}")
 
@@ -427,9 +427,14 @@ Only the coordinator starts subagents; workers never do.
 - The legacy theme CSS and vendor libraries (jQuery plugins, chart and map libraries) are loaded
   globally, as in the legacy app. Keep the legacy markup structure, wrapper elements and class names so
   the theme styles your component the same way; use library globals as the legacy code does.
+- A prompt section "What the legacy app renders (captured at runtime)" is the markup the legacy app
+  really produced for this unit. Match its element structure, wrappers and class names exactly; it wins
+  over a guess from the template when they disagree (template functions, `replace: true`, transclusion).
 - "Match the legacy app" repairs list concrete differences (missing text, font/colour/position of an
-  element, missing charts or tables, errors only the new app has). Fix them in the markup and
-  behaviour; do not restyle with new CSS what the legacy theme already styles.
+  element, markup structure that differs from the legacy snapshot, a component that looks different at
+  some viewport, with a legacy | new | diff crop image, missing charts or tables, errors only the new
+  app has). Fix them in the markup and behaviour; do not restyle with new CSS what the legacy theme
+  already styles. If a component only moved because something above it changed, leave it.
 - `public_interface_summary` must be declaration-only TypeScript (no bodies), because dependent
   units see only this summary.
 - Never edit `<target>/.ng-migrator/` or write files in the target with your own edit tools.

@@ -6,6 +6,8 @@ background thread so Copilot can start a migration from chat without a separate 
 
 from __future__ import annotations
 
+import asyncio
+
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +19,7 @@ from .analyzer import analyze
 from .models import MigrationManifest
 from .rulebook import default_rules_path
 from .legacy_assets import migrate_global_assets
+from .legacy_dom import capture_legacy_dom
 from .scaffolder import ScaffoldReport, Scaffolder
 
 
@@ -86,6 +89,13 @@ def prepare(
             log(f"note: {note.splitlines()[0]}")
     except Exception as exc:  # the look matters, but the migration can proceed without it
         log(f"warning: global assets were not migrated: {exc}")
+
+    if parity_check:
+        log("Legacy DOM: loading every legacy route to record what each unit renders")
+        try:
+            log(asyncio.run(capture_legacy_dom(target, manifest, log=lambda _m: None)))
+        except Exception as exc:  # prompts fall back to the templates
+            log(f"warning: legacy DOM was not captured: {exc}")
 
     orch = Orchestrator.initialize(
         manifest, target, rules or default_rules_path(), concurrency=concurrency, check=check,

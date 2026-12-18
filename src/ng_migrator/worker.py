@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 
 from .analyzer import EVENT_BUS_ID, kebab, load_manifest, render_unit_source, write_manifest
 from .legacy_assets import THEME_DIR, LegacyAssets, scripts_guidance
+from .legacy_dom import snapshot as legacy_snapshot
 from .parity import parity_by_unit, run_parity, summarize as parity_summary, write_report as write_parity_report
 from .smoke import RouteResult, SourceMaps, _full_paths, dist_dir, run_smoke
 from .compiler_loop import (
@@ -517,7 +518,12 @@ class Orchestrator:
             extra = f", selector `{dep.selector}`" if dep.selector and dep.kind != UnitKind.FILTER else ""
             if dep.kind == UnitKind.FILTER:
                 extra = f", pipe name `{dep.selector}`"
-            if dep.attribute_component:
+            if dep.attribute_component and dep.host_tag:
+                attr = dep.selector.strip("[]") if dep.selector else ""
+                extra += (f". Where the legacy markup had `<{kebab(dep.name)}>` (or the `{kebab(dep.name)}` attribute), "
+                          f"write `<{dep.host_tag} {attr}></{dep.host_tag}>`: the legacy app replaced that element with "
+                          f"a `<{dep.host_tag}>`, and this keeps the same DOM")
+            elif dep.attribute_component:
                 attr = dep.selector.strip("[]") if dep.selector else ""
                 extra += (f". Use it as an attribute on the element the legacy markup put `{kebab(dep.name)}` on: "
                           f"`<div class=\"(the legacy classes)\" {attr} (inputs)>`, keeping that element's classes; "
@@ -572,7 +578,16 @@ class Orchestrator:
                     f"(templateUrl `./{PurePosixPath(_sibling(unit.target_ts_path, '.html')).name}`)."
                 )
         lines.append(f"- Approach: {KIND_GUIDE[unit.kind]}")
-        if unit.attribute_component:
+        if unit.attribute_component and unit.host_tag:
+            attr = unit.selector.strip("[]") if unit.selector else ""
+            lines.append(
+                f"- Shape: the legacy directive used `replace: true`, so its template's root element "
+                f"`<{unit.host_tag} {unit.host_attrs}>` replaced the directive's element. Keep that DOM: a standalone "
+                f"@Component with the attribute selector `{unit.selector}`, used as `<{unit.host_tag} {attr}>`. The "
+                "root element is the host: put its static attributes and classes in `host` (for example "
+                "`host: {class: '...'}`), its bindings and listeners as host bindings, and only the root's children "
+                "in this component's template. Never set `class`/`className` on the host imperatively.")
+        elif unit.attribute_component:
             attr = unit.selector.strip("[]") if unit.selector else ""
             lines.append(
                 f"- Shape: a standalone @Component with the attribute selector `{unit.selector}`, used as "
@@ -591,6 +606,15 @@ class Orchestrator:
         templates = self._templates(unit)
         if templates:
             parts += ["## Legacy templates", *templates]
+        rendered = legacy_snapshot(self.target, unit.id)
+        if rendered:
+            parts += ["## What the legacy app renders (captured at runtime)",
+                      "The legacy app was loaded in headless Chrome and this is the markup this unit produced "
+                      "(framework attributes and classes removed, long repeats shortened). Reproduce this element "
+                      "structure, the wrapper elements and the class names exactly, since the legacy theme styles "
+                      "them; take behaviour and bindings from the legacy source and templates. "
+                      "`<!-- name -->` marks where another unit renders.",
+                      f"```html\n{rendered.strip()}\n```"]
         deps = self._dep_interfaces(unit)
         if deps:
             parts += [
@@ -731,10 +755,11 @@ class Orchestrator:
         if r.last_errors and all(e.startswith("parity") for e in r.last_errors):
             return (
                 f"# Match the legacy app: `{unit.id}`\n\n"
-                "The app builds and runs, but the parity check (both apps side by side in headless Chrome, "
-                "1440x900) found that what this unit renders differs from the legacy app. The legacy theme and "
-                "vendor libraries are loaded globally, so most differences come from markup: restore the legacy "
-                "element structure, wrapper elements and class names from the legacy template below, and the "
+                "The app builds and runs, but the parity check (both apps side by side in headless Chrome at "
+                "1920, 1440, 768 and 375 px wide) found that what this unit renders differs from the legacy app. "
+                "Crop images show legacy | new | diff. The legacy theme and vendor libraries are loaded globally, "
+                "so most differences come from markup: restore the legacy element structure, wrapper elements "
+                "and class names from the runtime snapshot and legacy template below, and the "
                 "legacy behaviour (initial state, data shown, widgets created). Keep the planned file path, "
                 "exported name and selector. Call `submit_artifact` with the complete artifact. If a difference "
                 "cannot be fixed in this unit, say so in `public_interface_summary` comments.\n\n"

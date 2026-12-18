@@ -39,6 +39,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 │   ├── smoke.py          # Runtime check: serve the build, load every legacy route in headless Chrome (CDP over a pipe), source maps -> units
 │   ├── legacy_assets.py  # Global look and feel: bower vendor CSS/JS -> angular.json, Sass theme -> src/legacy-theme/theme.css, vendor images, servable legacy copy
 │   ├── parity.py         # Parity check: legacy app vs new app per route (screenshots, diff, text, styles, content), PARITY.md, findings -> units
+│   ├── legacy_dom.py     # Legacy DOM capture: instrumented legacy app, per-unit rendered markup + skeleton -> prompts and structure diffs
 │   ├── toolchain.py      # Finds npx when the editor's PATH lacks nvm/Volta/fnm/Homebrew (NG_MIGRATOR_NODE_BIN override)
 │   ├── launcher.py       # How configs launch the tool: uvx from git / PyPI, or the local executable (PEP 610 detection)
 │   └── models.py         # Pydantic: manifest, units, MigratedArtifact, WorkTask, RunState, diagnostics
@@ -88,7 +89,8 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
    - gulp tasks that copy from bower_components (vendor images) are copied to `public/`.
    - External `<link>`/`<script>` tags from the legacy index.html go into the new one.
    - `hosts.css` gives `display: contents` to hosts of `replace: true` directives and routed units.
-   - `.ng-migrator/legacy-serve/index.html` gets the bower and inject blocks filled, so the legacy app can be served for parity.
+   - `.ng-migrator/legacy-serve/index.html` gets the bower and inject blocks filled, so the legacy app can be served for parity. It also loads `/ngm-instrument.js` right after angular.js: it wraps `module.directive` so every directive's compile tags its element with `data-ngm-unit`.
+   - Legacy DOM capture (`legacy_dom.capture_legacy_dom`, after global assets, skipped with `--no-parity`): every legacy route is loaded in headless Chrome and each unit's first rendered instance is saved to `.ng-migrator/legacy-dom/<uid>.html` (cleaned: framework attributes and classes dropped, hidden elements skipped, nested units as `<!-- name -->`, runs of more than 3 like siblings collapsed) plus a `tag.class` skeleton. A route's controller/page gets the innermost filled ui-view. `index.json` holds a source fingerprint, so resume skips it when nothing changed. Prompts show it as "What the legacy app renders (captured at runtime)".
    - `src/legacy-theme/` is engine-owned: submits can't write there.
 
 ### Stage 3: Generation by Copilot (`rulebook.py`, `worker.py`, `mcp_server.py`)
@@ -120,7 +122,10 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - **Runtime check:** after the last tier's `ng build` passes, `smoke.py` serves the build output and opens every legacy leaf route in headless Chrome. Console errors, uncaught exceptions, routes that don't render their expected component and empty components become `RUNTIME` diagnostics, mapped to units through the dev build's source maps (else: route config → routing unit, missing root provider → app root, error on every route → app root, otherwise the route's unit). They go through the same repair/stub loop. 404s go to `MANUAL_REVIEW.md`. Off with `run --no-runtime-check`; skipped (with a note) when no Chrome/Chromium/Edge is found or on Windows.
 - **Parity check:** when the runtime check is clean, `parity.py` serves the legacy app and the build side by side and loads every route in both.
   - The legacy app is served from an overlay of `legacy-serve/`, `legacy-vendor/`, the source tree and `public/`. Each page waits at least 8 s, because preloaders hold the page.
-  - Findings per route: screen share that differs (canvas diff in Chrome), legacy text missing (numbers ignored), same-text elements whose font, weight, colour, background, left edge or width changed (attributed to the innermost new component host), lost content kinds, and errors only the new app has.
+  - Pages are deterministic (`DETERMINISTIC_JS` via `Page.addScriptToEvaluateOnNewDocument`: seeded `Math.random`, a clock fixed at 2026-01-15 that advances, transitions and animations off). Text, style and structure are compared at 1440x900; full-page screenshots (capped at 6000 px) are taken at 1440x900, 1920x1080, 768x1024 and 375x812 by resizing the same page.
+  - Visual diffs don't stretch (canvas = the larger image). The new app's unit boxes (`boxes_js`) get the share of their area that changed; smallest boxes claim pixels first, so a parent isn't blamed for its child. A unit at ≥ 15% (`UNIT_VISUAL_SHARE`) at any viewport gets an actionable `visual` finding with a legacy | new | diff crop in `.ng-migrator/parity/crops/`.
+  - Structure: the legacy and new skeletons of each unit are compared (`skeleton_lines` maps nested units to unit ids and custom hosts to `host`); below 70% alike (`STRUCTURE_RATIO`) is an actionable `structure` finding with a diff excerpt.
+  - Other findings per route: page share that differs per viewport, legacy text missing (numbers ignored), same-text elements whose font, weight, colour, background, left edge or width changed (attributed to the innermost new component host), lost content kinds, and errors only the new app has.
   - Actionable findings become one "Match the legacy app" repair per unit (`PARITY_ROUNDS`, `UnitResult.parity_rounds`; `repair_attempts` is reset). The rest go to `PARITY.md`.
   - On resume, a finished run without `parity_done` rebuilds its last tier so parity runs.
   - Off with `run --no-parity`.

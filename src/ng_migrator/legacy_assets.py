@@ -437,6 +437,40 @@ def absolutize_urls(css: str, entry_dir: Path, source_root: Path, components: Pa
     return re.sub(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""", fix, css), missing
 
 
+def rewrite_element_selectors(css: str, manifest: MigrationManifest) -> tuple[str, list[str]]:
+    """Theme rules that target a legacy directive's element name (`ba-sidebar .x`) must target the new
+    component's selector (`app-ba-sidebar .x`, or `aside[appBaSidebar]` for replace: true hosts)."""
+    from .analyzer import kebab
+
+    names: dict[str, str] = {}
+    for u in manifest.units.values():
+        if u.kind not in (UnitKind.DIRECTIVE, UnitKind.COMPONENT) or not u.selector or u.inlined:
+            continue
+        legacy = kebab(u.name)
+        if u.host_tag:
+            names[legacy] = f"{u.host_tag}{u.selector}"
+        elif not u.selector.startswith("[") and legacy != u.selector:
+            names[legacy] = u.selector
+    if not names:
+        return css, []
+    hits: list[str] = []
+    pattern = re.compile(r"(?<![\w\-.#:\[=\"'])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+                         + r")(?![\w-])")
+
+    def prelude(m: re.Match) -> str:
+        text = m.group(1)
+        if text.lstrip().startswith("@"):
+            return m.group(0)
+
+        def sub(mm: re.Match) -> str:
+            hits.append(mm.group(1))
+            return names[mm.group(1)]
+        return pattern.sub(sub, text) + "{"
+
+    out = re.sub(r"([^{};]+)\{", prelude, css)
+    return out, sorted(set(hits))
+
+
 # --------------------------------------------------------------------------- #
 # Component hosts and legacy element names
 # --------------------------------------------------------------------------- #
@@ -572,6 +606,16 @@ def build_legacy_serve(target: Path, source_root: Path, manifest: MigrationManif
         html = re.sub(r"<!--\s*inject:css\s*-->.*?<!--\s*endinject\s*-->", lambda _: theme, html, count=1, flags=re.S)
     elif theme:
         html = html.replace("</head>", theme + "\n</head>", 1)
+    # Tag what each directive renders (legacy_dom): loaded right after angular.js, before the app's scripts.
+    from .legacy_dom import INSTRUMENT_JS, INSTRUMENT_URL
+
+    instrument = f'<script src="{INSTRUMENT_URL}"></script>'
+    m = re.search(r'<script[^>]+src="[^"]*/angular(\.min)?\.js"[^>]*>\s*</script>', html)
+    if m:
+        html = html[:m.end()] + "\n" + instrument + html[m.end():]
+    else:
+        assets.notes.append("angular.js was not found in the legacy index.html: legacy DOM capture cannot tag directives")
+    (serve / INSTRUMENT_URL.lstrip("/")).write_text(INSTRUMENT_JS, encoding="utf-8")
     (serve / "index.html").write_text(html, encoding="utf-8")
     if assets.theme_css:
         shutil.copy2(target / assets.theme_css, serve / LEGACY_THEME_URL.lstrip("/"))
@@ -635,6 +679,12 @@ def migrate_global_assets(target: Path, manifest: MigrationManifest, *, log=prin
         sass_bin = [str(sass)] if sass.exists() else ["npx", "-y", "sass@1.77"]
         theme, notes = compile_theme(entry, source_root, target, components, sass_bin, log)
         assets.theme_css, assets.notes = theme, assets.notes + notes
+        if theme:
+            css, renamed = rewrite_element_selectors((target / theme).read_text(encoding="utf-8"), manifest)
+            if renamed:
+                (target / theme).write_text(css, encoding="utf-8")
+                assets.notes.append("theme selectors for legacy elements renamed to the new components: "
+                                    + ", ".join(renamed))
     elif any(source_root.rglob("*.less")):
         assets.notes.append("the legacy app uses LESS stylesheets; they are not migrated automatically")
 

@@ -944,12 +944,27 @@ class Analyzer:
             if not has_template:
                 continue
             u.has_view = True
+            if re.search(r"\breplace\s*:\s*true", src):
+                root = self._template_root(u)
+                if root is not None:
+                    u.host_tag, u.host_attrs = root
+                    u.attribute_component = True
+                    continue
             restrict = re.search(r"""\brestrict\s*:\s*['"]([A-Za-z]+)['"]""", src)
             letters = restrict.group(1).upper() if restrict else "EA"
             legacy = kebab(u.name)
             as_element = bool(re.search(rf"<{re.escape(legacy)}(?![\w-])", all_html))
             if "A" in letters and ("E" not in letters or not as_element):
                 u.attribute_component = True
+
+    def _template_root(self, u: MigrationUnit) -> tuple[str, str] | None:
+        """(tag, attribute text) of a static template's single root element."""
+        html = self._html.get(u.template_files[0], "") if u.template_files else (u.inline_template or "")
+        html = re.sub(r"<!--.*?-->", "", html, flags=re.S).strip()
+        m = re.match(r"<([a-zA-Z][\w-]*)((?:\s+[^>]*?)?)\s*(/?)>", html)
+        if not m or "{{" in m.group(1):
+            return None
+        return m.group(1).lower(), re.sub(r"\s+", " ", m.group(2)).strip()
 
     def _skip_unused_views(self) -> None:
         """A directive or component that no template in the app uses (by element or attribute) and no route

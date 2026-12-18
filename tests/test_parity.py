@@ -140,7 +140,9 @@ def test_hosts_and_external_tags(tmp_path):
     src = _theme_app(tmp_path / "src")
     m = analyze(src)
     css = hosts_css(m, src)
-    assert m.units["directive:topBar"].selector in css and m.units["page:homePage"].selector in css
+    top = m.units["directive:topBar"]
+    assert top.host_tag == "div" and top.host_attrs == 'class="top"' and top.selector == "[appTopBar]"
+    assert top.selector not in css and m.units["page:homePage"].selector in css  # no extra host to hide
     assert m.units["directive:chip"].selector not in css and "display: contents" in css
     tags = external_tags((src / "index.html").read_text())
     assert len(tags) == 2 and not any("googletagmanager" in t for t in tags)
@@ -229,3 +231,108 @@ async def test_build_runs_parity_once_per_unit_and_writes_report(tmp_path, monke
     assert orch.state.results["page:homePage"].status == UnitStatus.PASSED
     report = write_report(target, None, "skipped", None)
     assert "skipped" in report.read_text()
+
+
+# --------------------------------------------------------------------------- #
+# Legacy DOM snapshots, structure and region diffs
+# --------------------------------------------------------------------------- #
+
+import pytest
+
+from ng_migrator.legacy_assets import LegacyAssets, build_legacy_serve, rewrite_element_selectors
+from ng_migrator.legacy_dom import DOM_DIR, SERIALIZE_JS, legacy_labels, new_labels, new_probe_js
+from ng_migrator.parity import compare_structure, diff_images, skeleton_lines
+from ng_migrator.smoke import Chrome, StaticServer, find_chrome
+
+
+def _view_app(root: Path) -> Path:
+    (root / "app").mkdir(parents=True)
+    (root / "index.html").write_text(
+        '<html><head><script src="../bower_components/angular/angular.js"></script></head>'
+        '<body ng-app="app"><ba-sidebar></ba-sidebar><div ui-view></div></body></html>')
+    (root / "app" / "app.js").write_text(
+        "angular.module('app', ['ui.router']).config(function($stateProvider) {\n"
+        "  $stateProvider.state('home', {url: '/home', templateUrl: 'app/home.html'});\n})\n"
+        ".directive('baSidebar', function() { return {restrict: 'E', replace: true, "
+        "template: '<aside class=\"al-sidebar\"><ul></ul></aside>'}; });\n")
+    (root / "app" / "home.html").write_text('<div class="home"><h1>Home</h1></div>')
+    return root
+
+
+def test_legacy_serve_loads_the_instrumentation_after_angular(tmp_path):
+    src = _view_app(tmp_path / "src")
+    m = analyze(src)
+    target = tmp_path / "out"
+    assets = LegacyAssets(legacy_root=str(src))
+    assert build_legacy_serve(target, src, m, assets, None)
+    html = (target / ".ng-migrator/legacy-serve/index.html").read_text()
+    assert html.index("angular.js") < html.index("/ngm-instrument.js")
+    assert "angular.module = function" in (target / ".ng-migrator/legacy-serve/ngm-instrument.js").read_text()
+
+
+def test_theme_selectors_follow_the_new_hosts(tmp_path):
+    m = analyze(_view_app(tmp_path / "src"))
+    css, renamed = rewrite_element_selectors("ba-sidebar .x, .y > ba-sidebar{color:red} .ba-sidebar{}", m)
+    assert "ba-sidebar" in " ".join(renamed)
+    assert ".ba-sidebar{}" in css and "aside[appBaSidebar] .x" in css
+
+
+def test_snapshot_goes_into_the_prompt(tmp_path):
+    src = _view_app(tmp_path / "src")
+    m = analyze(src)
+    orch = Orchestrator.initialize(m, tmp_path / "out", RULES)
+    uid = next(u for u in m.units if u.endswith("baSidebar"))
+    (orch.target / DOM_DIR).mkdir(parents=True)
+    (orch.target / DOM_DIR / f"{uid.replace(':', '_')}.html").write_text('<aside class="al-sidebar">\n  <ul></ul>\n</aside>')
+    prompt = orch.render_migrate_prompt(m.units[uid])
+    assert "What the legacy app renders (captured at runtime)" in prompt
+    assert '<aside class="al-sidebar">' in prompt
+
+
+def test_structure_compare_maps_labels_and_reports_real_changes():
+    route = RouteCheck("/home", "page:home", "app-home-page")
+    old_labels = {"baPanel": "directive:baPanel"}
+    nu_labels = {"[appBaPanel]": "directive:baPanel", "app-home-page": "page:home"}
+    legacy = {"__page__": {"skeleton": "div.row\n  div.col-md-6\n    [baPanel]\n  div.col-md-6\n    h3.title\n    ul.list\n      li\n      ...x4"}}
+    same = {"app-home-page": {"skeleton": "div.row\n  div.col-md-6\n    [[appBaPanel]]\n  div.col-md-6\n    h3.title\n    ul.list\n      li\n      ...x9"}}
+    assert skeleton_lines("ba-x.a\n  [baPanel]\n  ...x3", old_labels) == ["host.a", "[directive:baPanel]", "..."]
+    assert compare_structure(route, legacy, same, old_labels, nu_labels) == []
+    changed = {"app-home-page": {"skeleton": "div.container\n  table.table\n    tr\n    tr"}}
+    found = compare_structure(route, legacy, changed, old_labels, nu_labels)
+    assert len(found) == 1 and found[0].unit_id == "page:home" and found[0].kind == "structure"
+    assert "-div.row" in found[0].detail.replace(" ", "")
+
+
+chrome_only = pytest.mark.skipif(find_chrome() is None, reason="needs Chrome")
+
+
+@chrome_only
+async def test_region_diff_blames_the_innermost_changed_unit(tmp_path):
+    def page(color: str) -> str:
+        return ('<html><body style="margin:0"><app-outer style="display:block;width:400px;height:300px">'
+                f'<app-inner style="display:block;width:200px;height:100px;background:{color}"></app-inner>'
+                '</app-outer></body></html>')
+
+    (tmp_path / "a.html").write_text(page("#fff"))
+    (tmp_path / "b.html").write_text(page("#000"))
+    from ng_migrator.legacy_dom import boxes_js
+    from ng_migrator.parity import visit_page
+
+    labels = {"app-outer": "c:outer", "app-inner": "c:inner"}
+    with StaticServer(tmp_path) as srv:
+        async with Chrome(find_chrome()) as b:
+            import ng_migrator.parity as P
+
+            old_wait = dict(P.MIN_WAIT)
+            P.MIN_WAIT.update(legacy=0.5, new=0.5)
+            try:
+                a = await visit_page(b, srv.base_url + "/a.html", "legacy", viewports=[(800, 600)])
+                n = await visit_page(b, srv.base_url + "/b.html", "new", viewports=[(800, 600)], boxes=boxes_js(labels),
+                                     probes={"dom": new_probe_js(labels)})
+            finally:
+                P.MIN_WAIT.update(old_wait)
+            d = await diff_images(b, a.shots["800x600"], n.shots["800x600"], n.boxes["800x600"], 0.15)
+    assert d["units"]["app-inner"]["share"] > 0.9
+    assert d["units"]["app-outer"]["share"] < 0.05  # the child's pixels are not counted again
+    assert list(d["crops"]) == ["app-inner"] and d["crops"]["app-inner"][:4] == b"\x89PNG"
+    assert "app-inner" in n.extra["dom"]["app-outer"]["skeleton"] or "[app-inner]" in n.extra["dom"]["app-outer"]["skeleton"]

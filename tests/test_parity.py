@@ -339,3 +339,22 @@ async def test_region_diff_blames_the_innermost_changed_unit(tmp_path):
     assert d["units"]["app-outer"]["share"] < 0.05  # the child's pixels are not counted again
     assert list(d["crops"]) == ["app-inner"] and d["crops"]["app-inner"][:4] == b"\x89PNG"
     assert "app-inner" in n.extra["dom"]["app-outer"]["skeleton"] or "[app-inner]" in n.extra["dom"]["app-outer"]["skeleton"]
+
+
+def test_hidden_text_is_blamed_on_its_legacy_unit_and_contrast_is_checked():
+    from ng_migrator.parity import contrast
+
+    route = RouteCheck("/dashboard", "page:dashboard", "app-dashboard-page")
+    el = {"t": "Components", "tag": "span", "x": 10, "y": 10, "w": 80, "h": 20, "fs": "13px", "fw": "400",
+          "c": "rgb(255, 255, 255)", "bg": "rgb(40, 50, 60)", "ff": "Roboto", "owners": [], "units": ["baSidebar"]}
+    title = dict(el, t="Acquisition Channels", units=[])
+    old = {"els": [el, title], "text": "Components Acquisition Channels", "vtext": "Components Acquisition Channels"}
+    new = {"els": [dict(title, c="rgb(250, 250, 250)", bg="rgb(255, 255, 255)", owners=["app-traffic-chart"])],
+           "text": "Components Acquisition Channels", "vtext": "Acquisition Channels"}
+    res = compare(route, old, new, [], [], {"app-traffic-chart": "directive:trafficChart"},
+                  {"baSidebar": "directive:baSidebar"})
+    hidden = [f for f in res.findings if f.kind == "missing text"]
+    assert len(hidden) == 1 and hidden[0].unit_id == "directive:baSidebar" and "not visible" in hidden[0].detail
+    style = [f for f in res.findings if f.kind == "style"]
+    assert style and style[0].unit_id == "directive:trafficChart" and "unreadable" in style[0].detail
+    assert contrast("rgb(0, 0, 0)", "rgb(255, 255, 255)") == 21.0

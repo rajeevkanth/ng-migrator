@@ -44,24 +44,43 @@ MAX_WAIT_S = 25.0
 MAX_LINES_PER_UNIT = 30
 
 PROBE = r"""(() => {
+  // Visible: has a box, is not hidden, and no ancestor with overflow clipping cuts it away entirely.
   const vis = el => { const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) return false;
-    const s = getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0.05; };
+    const s = getComputedStyle(el); if (s.visibility === 'hidden' || s.display === 'none' || +s.opacity <= 0.05) return false;
+    for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+      const as = getComputedStyle(a);
+      if (+as.opacity <= 0.05) return false;
+      if (as.overflow === 'visible' && as.overflowX === 'visible' && as.overflowY === 'visible') continue;
+      const q = a.getBoundingClientRect();
+      if (Math.min(r.right, q.right) - Math.max(r.left, q.left) < 1 || Math.min(r.bottom, q.bottom) - Math.max(r.top, q.top) < 1) return false;
+    }
+    return true; };
+  // Legacy units around an element (innermost first): directives tagged by the instrumentation, ng-controller, custom tags.
+  const unitsOf = el => { const out = [];
+    for (let e = el; e && e !== document.body; e = e.parentElement) {
+      for (const n of (e.getAttribute('data-ngm-unit') || '').split(' ')) if (n) out.push(n);
+      const c = e.getAttribute('ng-controller'); if (c) out.push('ctrl:' + c.split(' as ')[0].trim());
+      if (e.tagName.includes('-')) out.push('tag:' + e.tagName.toLowerCase());
+    } return out; };
   const bgOf = el => { for (let e = el; e; e = e.parentElement) { const b = getComputedStyle(e).backgroundColor;
     if (b && b !== 'transparent' && !/rgba\(.*,\s*0\)$/.test(b)) return b; } return 'rgb(255, 255, 255)'; };
-  const els = [];
+  const els = [], vtext = [];
   for (const el of document.querySelectorAll('body *')) {
-    if (els.length >= 600) break;
-    if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName) || !vis(el)) continue;
+    if (els.length >= 800) break;
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) continue;
     const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').replace(/\s+/g, ' ').trim();
-    if (!own || own.length > 80) continue;
+    if (!own || !vis(el)) continue;
+    vtext.push(own);
+    if (own.length > 80) continue;
     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
     const owners = []; for (let e = el; e && e !== document.body; e = e.parentElement) if (e.tagName.includes('-')) owners.push(e.tagName.toLowerCase());
     els.push({ t: own, tag: el.tagName.toLowerCase(), x: Math.round(r.left + scrollX), y: Math.round(r.top + scrollY),
       w: Math.round(r.width), h: Math.round(r.height), fs: s.fontSize, fw: s.fontWeight, c: s.color, bg: bgOf(el),
-      ff: s.fontFamily.split(',')[0].replace(/["']/g, '').trim(), owners });
+      ff: s.fontFamily.split(',')[0].replace(/["']/g, '').trim(), owners, units: unitsOf(el) });
   }
   const n = sel => [...document.querySelectorAll(sel)].filter(vis).length;
-  return { els, text: (document.body.innerText || '').replace(/\s+/g, ' ').trim(), height: document.documentElement.scrollHeight,
+  return { els, text: (document.body.innerText || '').replace(/\s+/g, ' ').trim(), vtext: vtext.join(' ').replace(/\s+/g, ' '),
+    height: document.documentElement.scrollHeight,
     counts: { charts: n('canvas, svg, .amcharts-chart-div, .ct-chart, .morris-chart, .leaflet-container'),
       tables: n('table'), rows: n('tr'), 'form controls': n('input, select, textarea'), buttons: n('button, .btn'),
       images: n('img'), icons: n('i[class], .icon, [class*="ion-"], [class*="fa-"]'), links: n('a[href]') } };
@@ -304,8 +323,22 @@ def _dynamic(t: str) -> bool:
     return bool(re.fullmatch(r"[\d\s.,:%$€£+\-/()]*(am|pm)?", t.strip().lower())) or len(t.strip()) < 2
 
 
+def _lum(c: str) -> float:
+    def ch(v: float) -> float:
+        v /= 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = _rgb(c)
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def contrast(fg: str, bg: str) -> float:
+    """WCAG contrast ratio of two CSS colours (1 = invisible, 21 = black on white)."""
+    a, b = sorted((_lum(fg), _lum(bg)), reverse=True)
+    return round((a + 0.05) / (b + 0.05), 2)
+
+
 def compare(route: RouteCheck, old: dict, new: dict, old_errors: list[str], new_errors: list[str],
-            owners: dict[str, str]) -> RouteParity:
+            owners: dict[str, str], legacy_units: dict[str, str] | None = None) -> RouteParity:
     res = RouteParity(route=route, heights=(old.get("height", 0), new.get("height", 0)))
     res.legacy_errors = sorted(set(old_errors))
     res.new_errors = sorted(set(new_errors))
@@ -322,14 +355,21 @@ def compare(route: RouteCheck, old: dict, new: dict, old_errors: list[str], new_
     old_text, new_text = _norm(old.get("text", "")), _norm(new.get("text", ""))
     ow, nw = set(re.findall(r"[a-z]{3,}", old_text)), set(re.findall(r"[a-z]{3,}", new_text))
     res.text_match = round(len(ow & nw) / len(ow), 2) if ow else 1.0
-    missing = []
+    # Text the legacy page shows that the new page does not show: absent, or present but hidden (clipped by a
+    # zero-height container, invisible). Blamed on the legacy unit that rendered it, when known.
+    new_visible = _norm(new.get("vtext", "")) if "vtext" in new else new_text
+    legacy_units = legacy_units or {}
+    missing: list[str] = []
     for el in old.get("els", []):
         t = el["t"]
-        if _dynamic(t) or _norm(t) in new_text or t in missing:
+        if _dynamic(t) or _norm(t) in new_visible or t in missing:
             continue
         missing.append(t)
-    for t in missing[:25]:
-        res.findings.append(Finding("missing text", f'"{t}" is shown by the legacy page but not by the new one', route_unit))
+        unit = next((legacy_units[n] for n in el.get("units", []) if n in legacy_units), route_unit)
+        if len(missing) <= 25:
+            how = ("is in the new page but not visible (hidden, or clipped by a container with no height)"
+                   if _norm(t) in new_text else "is not in the new page")
+            res.findings.append(Finding("missing text", f'"{t}" is shown by the legacy page but {how}', unit))
 
     # Same text in both: compare how it looks (n-th occurrence matches n-th occurrence).
     by_text: dict[str, list[dict]] = {}
@@ -353,6 +393,9 @@ def compare(route: RouteCheck, old: dict, new: dict, old_errors: list[str], new_
             diffs.append(f"font-weight {el['fw']} -> {nu['fw']}")
         if el["ff"].lower() != nu["ff"].lower():
             diffs.append(f"font {el['ff']} -> {nu['ff']}")
+        old_c, new_c = contrast(el["c"], el["bg"]), contrast(nu["c"], nu["bg"])
+        if old_c >= 3 and new_c < 2:
+            diffs.append(f"unreadable: text/background contrast {old_c} -> {new_c}")
         if _dist(el["c"], nu["c"]) > 60:
             diffs.append(f"color {el['c']} -> {nu['c']}")
         if _dist(el["bg"], nu["bg"]) > 60:
@@ -467,7 +510,7 @@ async def run_parity(target: Path, manifest: MigrationManifest) -> tuple[list[Ro
                                            "legacy", probes={"dom": old_probe}, viewports=VIEWPORTS)
                     nu = await visit_page(browser, new.base_url + check.path, "new", probes={"dom": nu_probe},
                                           viewports=VIEWPORTS, boxes=nu_boxes)
-                    res = compare(check, old.probe, nu.probe, old.errors, nu.errors, owners)
+                    res = compare(check, old.probe, nu.probe, old.errors, nu.errors, owners, old_labels)
                     res.findings += compare_structure(check, old.extra.get("dom"), nu.extra.get("dom"),
                                                       old_labels, nu_labels)
                     slug = _slug(check.path)

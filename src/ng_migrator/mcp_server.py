@@ -45,8 +45,43 @@ server = MCPServer(name="ng-migrator", instructions=INSTRUCTIONS)
 _orchestrators: dict[str, Orchestrator] = {}
 
 
+def _needs_run(fn):
+    """Tools that need a run answer `not_started` (with what to do) instead of failing when there is none."""
+    import functools
+    import inspect
+
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except NotStarted as exc:
+                return _not_started(str(exc))
+    else:
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except NotStarted as exc:
+                return _not_started(str(exc))
+    return wrapper
+
+
+class NotStarted(Exception):
+    """No run in the target yet (or it was deleted): the agent must call start_migration."""
+
+
+def _not_started(target_dir: str) -> str:
+    return json.dumps({"state": "not_started", "target_dir": _key(target_dir),
+                       "message": "There is no migration in this folder (never started, or its files were deleted).",
+                       "next": "call start_migration(source_dir, target_dir), then setup_status until ready"}, indent=2)
+
+
 def _orch(target_dir: str) -> Orchestrator:
     key = str(Path(target_dir).expanduser().resolve())
+    if not (Path(key) / ".ng-migrator" / "state.json").exists():
+        _orchestrators.pop(key, None)
+        raise NotStarted(key)
     orch = _orchestrators.get(key)
     if orch is None or (orch.is_stale() and not orch.lock.locked()):
         orch = _orchestrators[key] = Orchestrator(Path(key))
@@ -133,6 +168,7 @@ def analyze(source_dir: str) -> str:
 
 
 @server.tool()
+@_needs_run
 def get_rulebook(target_dir: str) -> str:
     """Return the sanitized Angular 18 migration rulebook (greenfield override applied).
     Call once per conversation and follow it for every unit you write."""
@@ -140,6 +176,7 @@ def get_rulebook(target_dir: str) -> str:
 
 
 @server.tool()
+@_needs_run
 async def next_task(target_dir: str) -> str:
     """Lease the next unit of work. Returns JSON with `kind`:
     migrate/repair -> follow `instructions`, then call submit_artifact with unit_id and lease_token;
@@ -154,6 +191,7 @@ async def next_task(target_dir: str) -> str:
 
 
 @server.tool()
+@_needs_run
 async def submit_artifact(
     target_dir: str,
     unit_id: str,
@@ -187,6 +225,7 @@ async def submit_artifact(
 
 
 @server.tool()
+@_needs_run
 async def reclaim_tasks(target_dir: str) -> str:
     """Return every in-flight (leased) task to the queue. Use it when next_task keeps answering `wait` for
     tasks that none of your subagents is working on, e.g. leased in an earlier chat or before your context
@@ -195,6 +234,7 @@ async def reclaim_tasks(target_dir: str) -> str:
 
 
 @server.tool()
+@_needs_run
 async def reopen_unit(target_dir: str, unit_id: str, reason: str) -> str:
     """Reopen a unit that was already submitted because you found a defect in it (submit_artifact refuses a
     unit you no longer lease). `reason`: the defect and where it is. The unit becomes a repair task that
@@ -206,6 +246,7 @@ async def reopen_unit(target_dir: str, unit_id: str, reason: str) -> str:
 
 
 @server.tool()
+@_needs_run
 async def release_task(target_dir: str, unit_id: str, lease_token: str, reason: str = "") -> str:
     """Return a leased task to the queue without submitting (e.g. you cannot complete it)."""
     return await _orch(target_dir).release(unit_id, lease_token, reason)
@@ -230,6 +271,7 @@ BUILD_POLL_S = 45
 
 
 @server.tool()
+@_needs_run
 async def run_build(target_dir: str) -> str:
     """Compile the workspace for the current tier (`ng build`, or `tsc --noEmit` for intermediate
     tiers if configured); after the last tier also load every route (runtime check) and compare it with
@@ -253,6 +295,7 @@ async def run_build(target_dir: str) -> str:
 
 
 @server.tool()
+@_needs_run
 def status(target_dir: str) -> str:
     """Progress of the run: per-tier unit statuses, in-flight leases, stubs, build history."""
     return json.dumps(_orch(target_dir).status(), indent=2)

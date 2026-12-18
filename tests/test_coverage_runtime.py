@@ -670,3 +670,13 @@ async def test_agent_can_reopen_a_submitted_unit(tmp_path):
     orch.state.results[uid].reopens = MAX_REOPENS
     orch.state.results[uid].status = UnitStatus.GENERATED
     assert "not reopened again" in await orch.reopen(uid, "again")
+
+
+async def test_tools_on_an_empty_target_say_start_migration(tmp_path):
+    from ng_migrator import mcp_server
+
+    t = str(tmp_path / "empty")
+    for answer in (mcp_server.status(t), await mcp_server.next_task(t), await mcp_server.run_build(t),
+                   await mcp_server.reopen_unit(t, "component:x", "why")):
+        j = json.loads(answer)
+        assert j["state"] == "not_started" and "start_migration" in j["next"]

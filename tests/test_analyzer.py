@@ -132,3 +132,110 @@ def test_component_absorbs_named_controller(tmp_path):
     comp = m.units["component:profile"]
     assert comp.di_tokens == ["$http"]
     assert comp.inline_template == "<p>hi</p>"
+
+
+# --------------------------------------------------------------------------- #
+# TypeScript AngularJS in ES-module style (classes, imported registrations)
+# --------------------------------------------------------------------------- #
+
+
+def _ts_app(root: Path) -> Path:
+    files = {
+        "Legacy/Home/home.module.ts": """import * as angular from "angular";
+import { homeComponent } from "./home.component";
+import { HomeRouteConfig } from "./home.route";
+import { HomeDataService } from "./home-data.service";
+import { HeaderDirective } from "../Common/header.directive";
+import { notesModalComponent } from "./notes-modal.component";
+import { ErrorHandlerService } from "../../Shared/error-handler.service";
+export const homeModule = angular
+    .module('homeModule', [])
+    .service('homeDataService', HomeDataService)
+    .service('errorHandlerService', ErrorHandlerService)
+    .component(homeComponent.selector, homeComponent)
+    .component(notesModalComponent.selector, notesModalComponent)
+    .directive('header', HeaderDirective.factory())
+    .config(HomeRouteConfig);
+""",
+        "Legacy/Home/home.route.ts": """export class HomeRouteConfig {
+    public static $inject = ['$stateProvider'];
+    constructor($stateProvider: any) {
+        $stateProvider.state('home', { url: '/Home', template: '<home-component></home-component>' });
+    }
+}
+""",
+        "Legacy/Home/home.component.ts": """import { HomeController } from "./home.controller";
+export const homeComponent = {
+    selector: 'homeComponent',
+    templateUrl: './Legacy/home/home.component.html',
+    controller: HomeController,
+    controllerAs: 'vm'
+};
+""",
+        "Legacy/Home/home.controller.ts": """export class HomeController implements ng.IController {
+    public static $inject = ['homeDataService', '$uibModal'];
+    constructor(private homeDataService: any, private $uibModal: any) { }
+    openNotes(): void { this.$uibModal.open({ component: 'notesModalComponent' }); }
+}
+""",
+        "Legacy/Home/home.component.html": "<header></header><div class='home'>{{vm.title}}</div>",
+        "Legacy/Home/notes-modal.component.ts": """export const notesModalComponent = {
+    selector: 'notesModalComponent',
+    template: '<div class="modal-body">Notes</div>'
+};
+""",
+        "Legacy/Home/home-data.service.ts": """export class HomeDataService {
+    public static $inject = ['$http'];
+    constructor(private $http: ng.IHttpService) { }
+}
+""",
+        "Legacy/Common/header.directive.ts": """class HeaderController { public static $inject = ['$state']; constructor(private $state: any) { } }
+export class HeaderDirective implements ng.IDirective {
+    public restrict = "E";
+    public templateUrl = './Legacy/Common/header.directive.html';
+    public controller = HeaderController;
+    public static factory(): ng.IDirectiveFactory { return () => new HeaderDirective(); }
+}
+""",
+        "Legacy/Common/header.directive.html": "<nav class='top'>CBIS</nav>",
+        "Legacy/Home/Unused.html": "<p>dead</p>",
+        "Shared/error-handler.service.ts": """export class ErrorHandlerService {
+    constructor(private $state: any) { }
+}
+""",
+    }
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root / "Legacy"
+
+
+def test_typescript_module_style_registrations(tmp_path):
+    m = analyze(_ts_app(tmp_path))
+    home = m.units["component:homeComponent"]
+    assert home.template_files == ["Home/home.component.html"]  # web-root relative, case-insensitive
+    assert home.di_tokens == ["homeDataService", "$uibModal"]  # controller's static $inject
+    assert {s.file for s in home.spans} >= {"Home/home.component.ts", "Home/home.controller.ts"}
+    assert "service:homeDataService" in home.internal_deps
+    assert "component:notesModalComponent" in home.internal_deps  # opened as a modal by name
+    assert not m.units["component:notesModalComponent"].inlined
+    assert m.units["service:homeDataService"].di_tokens == ["$http"]
+    header = m.units["directive:header"]
+    assert header.template_files == ["Common/header.directive.html"] and header.di_tokens == ["$state"]
+    assert "directive:header" in home.internal_deps
+    routes = m.units["routing:AppRoutes"].routes
+    assert [(r.state_name, r.path, r.component) for r in routes] == [("home", "/Home", "homeComponent")]
+    err = m.units["service:errorHandlerService"]  # imported from outside the source root
+    assert [s.file for s in err.spans] == ["../Shared/error-handler.service.ts"] and err.di_tokens == ["$state"]
+    assert any("Home/Unused.html" in g for g in m.coverage_gaps)
+    assert not any("configures routes" in g or "no routes" in g for g in m.coverage_gaps)
+
+
+def test_coverage_reports_routes_the_analyzer_could_not_read(tmp_path):
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "app.js").write_text("angular.module('a', []).component('homePage', {template: '<p>x</p>'});\n")
+    (root / "routes.js").write_text("export function routes($stateProvider) { $stateProvider.state('h', {url: '/'}); }\n")
+    m = analyze(root)
+    assert any("routes.js configures routes" in g for g in m.coverage_gaps)
+    assert any("no routes were found" in g for g in m.coverage_gaps)

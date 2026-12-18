@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 import tree_sitter_javascript as tsjs
+import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser
 
 from .models import (
@@ -90,6 +91,7 @@ ROUTING_ID = "routing:AppRoutes"
 APP_ROOT_ID = "app_root:AppComponent"
 
 _JS_LANGUAGE = Language(tsjs.language())
+_TS_LANGUAGE = Language(tsts.language_typescript())  # TypeScript AngularJS code (typed params, static $inject)
 
 
 # --------------------------------------------------------------------------- #
@@ -97,8 +99,8 @@ _JS_LANGUAGE = Language(tsjs.language())
 # --------------------------------------------------------------------------- #
 
 
-def _parser() -> Parser:
-    return Parser(_JS_LANGUAGE)
+def _parser(rel: str = "") -> Parser:
+    return Parser(_TS_LANGUAGE if rel.endswith(".ts") else _JS_LANGUAGE)
 
 
 def kebab(name: str) -> str:
@@ -200,6 +202,7 @@ class _Registration:
     file: _File
     call: Node
     definition: Node | None
+    name_expr: Node | None = None  # `.component(homeComponent.selector, homeComponent)`: resolved later
 
 
 @dataclass
@@ -216,8 +219,18 @@ class _FileIndex:
     def __init__(self, f: _File):
         self.decls: dict[str, Node] = {}
         self.inject: dict[str, Node] = {}  # Name -> array node from `Name.$inject = [...]`
+        self.imports: dict[str, tuple[str, str]] = {}  # local name -> (module specifier, exported name)
         for n in _walk(f.root):
-            if n.type in ("function_declaration", "class_declaration", "generator_function_declaration"):
+            if n.type == "import_statement":
+                spec = f.string_value(n.child_by_field_name("source"))
+                for s in _walk(n):
+                    if spec and s.type == "import_specifier":
+                        name, alias = s.child_by_field_name("name"), s.child_by_field_name("alias")
+                        if name is not None:
+                            self.imports[f.text(alias or name)] = (spec, f.text(name))
+                continue
+            if n.type in ("function_declaration", "class_declaration", "abstract_class_declaration",
+                          "generator_function_declaration"):
                 name = n.child_by_field_name("name")
                 if name is not None:
                     self.decls.setdefault(f.text(name), n)
@@ -246,6 +259,8 @@ def _params(f: _File, fn: Node) -> list[str]:
         return [f.text(single)] if single is not None else []
     out = []
     for p in params.named_children:
+        if p.type in ("required_parameter", "optional_parameter"):  # TypeScript: `private $http: IHttpService`
+            p = p.child_by_field_name("pattern") or p
         if p.type == "identifier":
             out.append(f.text(p))
         elif p.type == "assignment_pattern":
@@ -259,6 +274,12 @@ def _class_ctor_params(f: _File, cls: Node) -> list[str]:
     body = cls.child_by_field_name("body")
     if body is None:
         return []
+    for m in body.named_children:  # `static $inject = ['$http', ...]` wins over parameter names
+        if m.type in ("public_field_definition", "field_definition"):
+            name = m.child_by_field_name("name") or m.child_by_field_name("property")
+            value = m.child_by_field_name("value")
+            if name is not None and f.text(name) == "$inject" and value is not None and value.type == "array":
+                return [v for v in (f.string_value(e) for e in value.named_children) if v]
     for m in body.named_children:
         if m.type == "method_definition":
             name = m.child_by_field_name("name")
@@ -267,18 +288,24 @@ def _class_ctor_params(f: _File, cls: Node) -> list[str]:
     return []
 
 
-def _resolve_definition(f: _File, idx: _FileIndex, node: Node | None, depth: int = 0) -> _Resolved:
+def _decl_value(decl: Node) -> Node | None:
+    return decl.child_by_field_name("value") if decl.type == "variable_declarator" else decl
+
+
+def _resolve_definition(f: _File, idx: _FileIndex, node: Node | None, depth: int = 0, resolver=None) -> _Resolved:
     """Resolve a registration's definition into DI tokens, spans and body subtrees."""
     res = _Resolved()
     if node is None or depth > 4:
         return res
     t = node.type
+    if t in ("as_expression", "satisfies_expression", "parenthesized_expression", "non_null_expression") and node.named_children:
+        return _resolve_definition(f, idx, node.named_children[0], depth + 1, resolver)
     if t == "array":
         elems = [c for c in node.named_children if c.type != "comment"]
         tokens = [f.string_value(e) for e in elems[:-1]]
         res.tokens = [tok for tok in tokens if tok]
         if elems:
-            inner = _resolve_definition(f, idx, elems[-1], depth + 1)
+            inner = _resolve_definition(f, idx, elems[-1], depth + 1, resolver)
             res.spans += inner.spans
             res.body_nodes += inner.body_nodes or [elems[-1]]
             res.controller_ref = inner.controller_ref
@@ -287,19 +314,37 @@ def _resolve_definition(f: _File, idx: _FileIndex, node: Node | None, depth: int
         res.tokens = _params(f, node)
         res.body_nodes.append(node)
         return res
-    if t in ("class", "class_declaration"):
+    if t in ("class", "class_declaration", "abstract_class_declaration"):
         res.tokens = _class_ctor_params(f, node)
         res.body_nodes.append(node)
+        body = node.child_by_field_name("body")
+        for m in body.named_children if body is not None else []:
+            key, value = _keyed_values(f, m)
+            if key == "controller" and value is not None:  # class-based directive: `public controller = HeaderCtrl`
+                ref = f.string_value(value)
+                if ref:
+                    res.controller_ref = ref.split(" as ")[0].strip()
+                else:
+                    inner = _resolve_definition(f, idx, value, depth + 1, resolver)
+                    res.tokens += inner.tokens
+                    res.spans += inner.spans
         return res
     if t == "identifier":
         name = f.text(node)
         decl = idx.decls.get(name)
         if decl is not None:
             res.spans.append(f.span(decl))
-            target = decl.child_by_field_name("value") if decl.type == "variable_declarator" else decl
-            inner = _resolve_definition(f, idx, target, depth + 1)
+            target = _decl_value(decl)
+            inner = _resolve_definition(f, idx, target, depth + 1, resolver)
             res.tokens, res.body_nodes, res.controller_ref = inner.tokens, inner.body_nodes, inner.controller_ref
             res.spans += inner.spans
+        elif resolver is not None and (found := resolver(f, name)) is not None:
+            # Declared in another file (`import { HomeController } from './home.controller'`): its code and DI
+            # tokens count; its subtrees belong to that file, so they are not searched for templates here.
+            of, oidx, odecl = found
+            inner = _resolve_definition(of, oidx, _decl_value(odecl), depth + 1, resolver)
+            res.spans += [of.span(_statement(odecl))] + inner.spans
+            res.tokens, res.controller_ref = inner.tokens, inner.controller_ref
         if name in idx.inject:
             inj_stmt = idx.inject[name]
             res.spans.append(f.span(inj_stmt))
@@ -319,12 +364,42 @@ def _resolve_definition(f: _File, idx: _FileIndex, node: Node | None, depth: int
                 if ref is not None:
                     res.controller_ref = ref.split(" as ")[0].strip()
                 else:
-                    inner = _resolve_definition(f, idx, value, depth + 1)
+                    inner = _resolve_definition(f, idx, value, depth + 1, resolver)
                     res.tokens += inner.tokens
                     res.spans += inner.spans
                     res.body_nodes += inner.body_nodes
         return res
     return res
+
+
+def _statement(decl: Node) -> Node:
+    """The whole declaration statement (`export const x = {...};`) of a declarator or class."""
+    n = decl
+    while n.parent is not None and n.parent.type in ("lexical_declaration", "variable_declaration", "export_statement"):
+        n = n.parent
+    return n
+
+
+def _keyed_values(f: _File, n: Node) -> tuple[str | None, Node | None]:
+    """(key, value) of an object pair or of a class field (`public templateUrl = '...'`)."""
+    if n.type == "pair":
+        return _pair_key(f, n), n.child_by_field_name("value")
+    if n.type in ("public_field_definition", "field_definition"):
+        name = n.child_by_field_name("name") or n.child_by_field_name("property")
+        return (f.text(name) if name is not None else None), n.child_by_field_name("value")
+    return None, None
+
+
+def _object_string(f: _File, obj: Node | None, key: str) -> str | None:
+    """`{selector: 'homeComponent'}` -> 'homeComponent'."""
+    while obj is not None and obj.type in ("as_expression", "satisfies_expression", "parenthesized_expression") and obj.named_children:
+        obj = obj.named_children[0]
+    if obj is None or obj.type != "object":
+        return None
+    for pair in obj.named_children:
+        if pair.type == "pair" and _pair_key(f, pair) == key:
+            return f.string_value(pair.child_by_field_name("value"))
+    return None
 
 
 def _pair_key(f: _File, pair: Node) -> str | None:
@@ -341,10 +416,9 @@ def _find_templates(f: _File, nodes: list[Node]) -> tuple[str | None, str | None
     template_url = inline = ctrl = None
     for root in nodes:
         for n in _walk(root):
-            if n.type != "pair":
+            key, value = _keyed_values(f, n)
+            if key is None:
                 continue
-            key = _pair_key(f, n)
-            value = n.child_by_field_name("value")
             if key == "templateUrl" and template_url is None:
                 template_url = f.string_value(value)
             elif key == "template" and inline is None:
@@ -420,6 +494,8 @@ def _find_registrations(f: _File) -> tuple[list[_Registration], dict[str, list[s
         name = f.string_value(args[0])
         if name:
             regs.append(_Registration(prop, name, mod, f, n, args[1] if len(args) > 1 else None))
+        elif args[0].type in ("member_expression", "identifier"):  # name held by a (possibly imported) object
+            regs.append(_Registration(prop, None, mod, f, n, args[1] if len(args) > 1 else None, name_expr=args[0]))
     return regs, module_decls
 
 
@@ -490,6 +566,10 @@ def _route_from_object(f: _File, obj: Node, route: RouteDef) -> RouteDef:
             route.controller = sval.split(" as ")[0].strip()
         elif key == "component":
             route.component = sval
+        elif key == "template" and sval and not route.component:
+            only = re.fullmatch(r"\s*<([a-z][\w]*-[\w-]*)(\s[^>]*)?>\s*</\1>\s*", sval)
+            if only:  # `template: '<home-component></home-component>'` renders that component
+                route.component = camel(only.group(1))
         elif key == "redirectTo":
             route.redirect_to = sval
         elif key == "name" and sval:
@@ -511,6 +591,8 @@ class Analyzer:
         self._files: dict[str, _File] = {}
         self._html: dict[str, str] = {}
         self._unit_files: dict[str, _File] = {}
+        self._indexes: dict[str, _FileIndex] = {}
+        self._external: dict[str, _File | None] = {}
 
     # ---- scanning -------------------------------------------------------- #
 
@@ -535,12 +617,11 @@ class Analyzer:
         for rel in html_files:
             self._html[rel] = (self.root / rel).read_text(encoding="utf-8", errors="replace")
 
-        parser = _parser()
         registrations: list[_Registration] = []
         events: list[tuple[str, int, EventUsage]] = []
         for rel in js_files:
             src = (self.root / rel).read_bytes()
-            f = _File(rel, src, parser.parse(src))
+            f = _File(rel, src, _parser(rel).parse(src))
             self._files[rel] = f
             regs, decls = _find_registrations(f)
             registrations += regs
@@ -550,7 +631,7 @@ class Analyzer:
             if not regs and not decls and rel.endswith(".js"):
                 self._add_utility(f)
 
-        self._build_units(registrations)
+        self._build_units(self._relocate(registrations))
         self._attach_events(events)
         self._pair_ng_controller_templates()
         self._pair_dialog_templates()
@@ -564,6 +645,7 @@ class Analyzer:
         self._plan_targets()
         self._third_party()
         self._unpaired_templates()
+        self._coverage()
         return m
 
     # ---- unit construction ---------------------------------------------- #
@@ -597,17 +679,97 @@ class Analyzer:
         )
         self._unit_files[uid] = f
 
+    # ---- cross-file resolution (TypeScript/ES module style) ------------- #
+
+    def _index(self, f: _File) -> _FileIndex:
+        idx = self._indexes.get(f.rel)
+        if idx is None:
+            idx = self._indexes[f.rel] = _FileIndex(f)
+        return idx
+
+    def _import(self, f: _File, name: str) -> tuple[_File, _FileIndex, Node] | None:
+        """`import { name } from './x'` in f: the file and declaration it names (relative imports only)."""
+        imp = self._index(f).imports.get(name)
+        if imp is None or not imp[0].startswith("."):
+            return None
+        spec, exported = imp
+        base = _normrel((PurePosixPath(f.rel).parent / spec).as_posix())
+        for cand in (base, base + ".ts", base + ".js", base + "/index.ts", base + "/index.js"):
+            tf = self._files.get(cand) or self._outside(cand)
+            if tf is not None:
+                tidx = self._index(tf)
+                decl = tidx.decls.get(exported)
+                return (tf, tidx, decl) if decl is not None else None
+        return None
+
+    def _outside(self, rel: str) -> _File | None:
+        """A file imported from outside the scanned tree (or skipped by it), e.g. `../../Angular/Service/x.ts` in
+        a hybrid app. It is parsed for the declarations units import; it is not scanned as part of the app."""
+        if rel in self._external:
+            return self._external[rel]
+        path = (self.root / rel).resolve()
+        tf = None
+        if path.is_file() and path.suffix in SOURCE_EXTS and not IGNORED_FILE_RE.search(path.name):
+            src = path.read_bytes()
+            tf = _File(rel, src, _parser(rel).parse(src))
+        self._external[rel] = tf
+        return tf
+
+    def _lookup(self, f: _File, name: str) -> tuple[_File, _FileIndex, Node] | None:
+        idx = self._index(f)
+        decl = idx.decls.get(name)
+        return (f, idx, decl) if decl is not None else self._import(f, name)
+
+    def _relocate(self, registrations: list[_Registration]) -> list[_Registration]:
+        """Registrations whose name or definition lives in another file:
+        `.component(homeComponent.selector, homeComponent)`, `.config(HomeRouteConfig)`,
+        `.service('homeDataService', homeDataService)` with the definition imported. The unit's code is the
+        imported declaration, so the registration moves to that file."""
+        out = []
+        for reg in registrations:
+            if reg.name is None and reg.name_expr is not None:
+                ne = reg.name_expr
+                if ne.type == "member_expression":
+                    obj, prop = _member_parts(reg.file, ne)
+                    hit = self._lookup(reg.file, reg.file.text(obj)) if obj is not None and obj.type == "identifier" else None
+                    reg.name = _object_string(hit[0], _decl_value(hit[2]), prop) if hit and prop else None
+                else:
+                    hit = self._lookup(reg.file, reg.file.text(ne))
+                    reg.name = hit[0].string_value(_decl_value(hit[2])) if hit else None
+                if not reg.name:
+                    self.manifest.warnings.append(
+                        f"{reg.file.rel}:{reg.call.start_point[0] + 1}: .{reg.kind}({reg.file.text(reg.name_expr)}, ...) "
+                        "names a unit this analyzer cannot resolve; it was skipped")
+                    continue
+            d = reg.definition
+            if d is not None and d.type == "call_expression":  # `.directive('header', HeaderDirective.factory())`
+                obj, _ = _member_parts(reg.file, d.child_by_field_name("function"))
+                hit = self._lookup(reg.file, reg.file.text(obj)) if obj is not None and obj.type == "identifier" else None
+                if hit is not None and hit[2].type in ("class_declaration", "abstract_class_declaration"):
+                    tf, _, decl = hit
+                    if tf is not reg.file:
+                        reg.file, reg.call = tf, _statement(decl)
+                    reg.definition = decl
+                    out.append(reg)
+                    continue
+            if d is not None and d.type == "identifier" and reg.file.text(d) not in self._index(reg.file).decls:
+                hit = self._import(reg.file, reg.file.text(d))
+                if hit is not None:
+                    tf, _, decl = hit
+                    reg.file, reg.call, reg.definition = tf, _statement(decl), _decl_value(decl)
+            out.append(reg)
+        return out
+
     def _build_units(self, registrations: list[_Registration]) -> None:
         m = self.manifest
-        indexes: dict[str, _FileIndex] = {}
         routing_blocks: list[tuple[_Registration, _Resolved]] = []
         bootstrap_blocks: list[tuple[_Registration, _Resolved]] = []
         controller_refs: dict[str, str] = {}  # unit id -> controller name it delegates to
 
         for reg in registrations:
             f = reg.file
-            idx = indexes.setdefault(f.rel, _FileIndex(f))
-            res = _resolve_definition(f, idx, reg.definition)
+            idx = self._index(f)
+            res = _resolve_definition(f, idx, reg.definition, resolver=self._import)
             args_node = reg.call.child_by_field_name("arguments")
             spans = [f.span(args_node if args_node is not None else reg.call)] + res.spans
 
@@ -736,7 +898,15 @@ class Analyzer:
         matches = [rel for rel in self._html if rel.endswith("/" + norm_url) or rel == norm_url]
         if not matches:  # templateUrl relative to a served root such as app/ or src/
             tail = "/".join(norm_url.split("/")[1:])
-            matches = [rel for rel in self._html if tail and rel.endswith("/" + tail)]
+            matches = [rel for rel in self._html if tail and (rel == tail or rel.endswith("/" + tail))]
+        if not matches:  # Windows-hosted apps: paths are case-insensitive (`./error/x.html` for `Error/x.html`)
+            low = {rel.lower(): rel for rel in self._html}
+            for c in candidates + [norm_url, "/".join(norm_url.split("/")[1:])]:
+                hit = low.get(_normpath(c).lower())
+                if hit:
+                    return hit
+            lows = [rel for rel in self._html if rel.lower().endswith("/" + norm_url.lower())]
+            matches = lows
         return sorted(matches, key=lambda r: (len(r), r))[0] if matches else None
 
     def _pair_ng_controller_templates(self) -> None:
@@ -1053,10 +1223,22 @@ class Analyzer:
             if u.kind == UnitKind.APP_ROOT and ROUTING_ID in m.units:
                 internal.append(ROUTING_ID)
             internal += self._template_usage(u)
+            if u.kind != UnitKind.ROUTING:  # `$uibModal.open({component: 'aliasesModalComponent'})`
+                for name in self._opened_components(u):
+                    internal += [t.id for t in self._units_named(name, {UnitKind.COMPONENT}) if t.id != uid]
             internal += u.requires + [v for _, v in sorted(u.included_units.items())]
             u.internal_deps = _dedupe(internal)
             u.builtin_deps = _dedupe(builtin)
             u.external_deps = _dedupe(external)
+
+    def _opened_components(self, unit: MigrationUnit) -> list[str]:
+        names = []
+        for span in unit.spans:
+            f = self._files.get(span.file)
+            if f is not None:
+                code = f.src[span.start_byte:span.end_byte].decode("utf-8", "replace")
+                names += re.findall(r"""\bcomponent\s*:\s*['"]([A-Za-z_$][\w$]*)['"]""", code)
+        return sorted(set(names))
 
     def _template_usage(self, unit: MigrationUnit) -> list[str]:
         """Pipes, child components and attribute directives referenced from a unit's templates."""
@@ -1187,6 +1369,37 @@ class Analyzer:
         used |= {r.template_file for u in m.units.values() for r in u.routes if r.template_file}
         m.unpaired_templates = sorted(rel for rel in self._html if rel not in used)
 
+    def _coverage(self) -> None:
+        """Legacy code that produced no unit: route configuration that yielded no routes, view templates no
+        unit owns, views with no routes at all. A registration style the analyzer does not follow shows up
+        here instead of as a quietly incomplete migration."""
+        m = self.manifest
+        gaps: list[str] = []
+        owned = {s.file for u in m.units.values() for s in u.spans}
+        routing = m.units.get(ROUTING_ID)
+        route_files = {s.file for s in routing.spans} if routing else set()
+        for rel in sorted(self._files):
+            code = self._files[rel].src.decode("utf-8", "replace")
+            if re.search(r"\$(state|route)Provider\b", code) and re.search(r"\.(state|when)\s*\(", code) \
+                    and rel not in route_files:
+                gaps.append(f"{rel} configures routes ($stateProvider/$routeProvider) but no route was read from it")
+        views = [u for u in m.units.values() if u.kind in (UnitKind.COMPONENT, UnitKind.CONTROLLER, UnitKind.PAGE)]
+        if views and not (routing and routing.routes):
+            gaps.append(f"no routes were found, but the app has {len(views)} view unit(s): the new app would have "
+                        "no pages to navigate to")
+        templates = [t for t in m.unpaired_templates if not t.endswith(("index.html", "index.htm"))]
+        if templates:
+            gaps.append(f"{len(templates)} template(s) are used by no unit (dead, or registered in a way the analyzer "
+                        f"does not follow): {', '.join(templates[:8])}{' ...' if len(templates) > 8 else ''}")
+        silent = [rel for rel in sorted(self._files) if rel.endswith(".ts") and rel not in owned
+                  and re.search(r"\bangular\b|\bng\.I[A-Z]", self._files[rel].src.decode("utf-8", "replace"))
+                  and not rel.endswith((".module.ts", "index.ts"))]
+        if silent:
+            gaps.append(f"{len(silent)} AngularJS TypeScript file(s) belong to no unit: {', '.join(silent[:8])}"
+                        f"{' ...' if len(silent) > 8 else ''}")
+        m.coverage_gaps = gaps
+        m.warnings += [f"coverage: {g}" for g in gaps]
+
     # ---- source extraction for prompts ---------------------------------- #
 
     def unit_source(self, unit: MigrationUnit) -> str:
@@ -1196,6 +1409,19 @@ class Analyzer:
 # --------------------------------------------------------------------------- #
 # Module-level helpers
 # --------------------------------------------------------------------------- #
+
+
+def _normrel(p: str) -> str:
+    """Like _normpath, but a path that leaves the root keeps its leading `..` parts."""
+    parts: list[str] = []
+    for part in p.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts)
 
 
 def _normpath(p: str) -> str:

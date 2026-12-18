@@ -479,6 +479,9 @@ class Orchestrator:
         msg = f"Migration complete. Workspace: {self.target}."
         if stubbed:
             msg += f" {len(stubbed)} unit(s) need manual review (see MANUAL_REVIEW.md): {', '.join(sorted(stubbed))}"
+        if self.manifest.coverage_gaps:
+            msg += (" WARNING, the migration may be incomplete: the analysis did not turn all legacy code into units "
+                    "(tell the user; also in MANUAL_REVIEW.md): " + " | ".join(self.manifest.coverage_gaps))
         return msg
 
     def _generate_event_bus(self) -> None:

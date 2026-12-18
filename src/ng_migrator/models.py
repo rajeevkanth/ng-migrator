@@ -140,6 +140,7 @@ class MigrationManifest(BaseModel):
     third_party: list[ThirdPartyDep] = Field(default_factory=list)
     cycles_broken: list[list[str]] = Field(default_factory=list)
     unpaired_templates: list[str] = Field(default_factory=list)
+    coverage_gaps: list[str] = Field(default_factory=list)  # legacy code the analysis did not turn into units
     warnings: list[str] = Field(default_factory=list)
 
     def unit(self, unit_id: str) -> MigrationUnit:

@@ -62,6 +62,8 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
   - templates: `templateUrl`, inline templates, route templates and `ng-controller` usage
   - route tables
   - `$broadcast` / `$emit` / `$on` events. Framework events beginning with `$` are excluded.
+- **TypeScript / ES-module style** (e.g. a hybrid app's `Angular1/` folder): `.ts` files are parsed with tree-sitter-typescript (typed parameters, `static $inject`). A registration whose name or definition is imported is resolved to the declaration in the other file and the unit's code moves there: `.component(homeComponent.selector, homeComponent)`, `.service('x', XService)`, `.config(HomeRouteConfig)` (a class whose constructor calls `$stateProvider.state`), `.directive('header', HeaderDirective.factory())` (class fields `templateUrl`, `controller`). Imports from outside the source root (`../../Angular/Service/x.ts`) are read but not scanned. `templateUrl` also resolves against the web root and case-insensitively. A route whose `template` is one component element routes to that component; `component: 'xModal'` in code (`$uibModal.open`) is a dependency.
+- **Coverage:** `manifest.coverage_gaps` lists route configuration that yielded no routes, views with no routes, templates no unit owns and AngularJS `.ts` files no unit covers. They are warnings, and the `done` message repeats them so an incomplete analysis cannot finish quietly.
 - **Merging:**
   - A component that names a registered controller absorbs that controller.
   - All routing `config` blocks merge into one `routing:AppRoutes` unit.

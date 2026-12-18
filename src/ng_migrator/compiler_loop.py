@@ -376,3 +376,57 @@ def incomplete_routes(ts: str) -> list[str]:
             frames[-1]["expect_key"] = True
         i += 1
     return bad
+
+
+_TAG_NAME = re.compile(r"<([a-zA-Z][\w:.-]*)")
+_ATTR_NAME = re.compile(r"""[^\s=>/"']+""")
+
+
+def duplicate_attributes(html: str) -> list[str]:
+    """Start tags that repeat an attribute (`class="a" ... class="b"`). Browsers and Angular keep only one,
+    silently dropping the other's classes or value. Returns '<tag> name' entries."""
+    out: list[str] = []
+    i, n = 0, len(html)
+    while True:
+        j = html.find("<", i)
+        if j < 0:
+            return out
+        if html.startswith("<!--", j):
+            k = html.find("-->", j)
+            i = n if k < 0 else k + 3
+            continue
+        m = _TAG_NAME.match(html, j)
+        if not m:
+            i = j + 1
+            continue
+        k, seen = m.end(), []
+        while k < n:
+            while k < n and html[k].isspace():
+                k += 1
+            if k >= n or html[k] == ">" or html.startswith("/>", k):
+                break
+            a = _ATTR_NAME.match(html, k)
+            if not a:
+                k += 1
+                continue
+            name = a.group(0)
+            k = a.end()
+            while k < n and html[k].isspace():
+                k += 1
+            if k < n and html[k] == "=":
+                k += 1
+                while k < n and html[k].isspace():
+                    k += 1
+                if k < n and html[k] in "\"'":
+                    end = html.find(html[k], k + 1)
+                    k = n if end < 0 else end + 1
+                else:
+                    v = re.compile(r"[^\s>]+").match(html, k)
+                    k = v.end() if v else k
+            key = name if name[:1] in "[(*#@" else name.lower()
+            if key in seen:
+                entry = f"<{m.group(1)}> {name}"
+                if entry not in out:
+                    out.append(entry)
+            seen.append(key)
+        i = k + 1

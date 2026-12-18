@@ -547,3 +547,77 @@ def test_released_stubs_get_another_try_on_resume(tmp_path):
     orch2 = Orchestrator.initialize(analyze(src), target, RULES)
     r = orch2.state.results[uid]
     assert r.status == UnitStatus.PENDING and r.releases == 0
+
+
+def _panel_app(root: Path, wrapper: bool = True) -> Path:
+    (root / "app").mkdir(parents=True)
+    panel = ("restrict: 'A', transclude: true, template: function (el, attrs) {"
+             " return '<div class=\"panel-heading\">' + attrs.baPanelTitle + '</div><div class=\"panel-body\" ng-transclude></div>'; }"
+             if wrapper else "restrict: 'A', link: function (s, el) { el.addClass('panel'); }")
+    (root / "app" / "app.js").write_text(f"""
+angular.module('demo', ['ui.router'])
+  .config(['$stateProvider', function ($stateProvider) {{
+    $stateProvider.state('dash', {{ url: '/dash', templateUrl: 'app/dash.html' }});
+  }}])
+  .directive('baPanel', function () {{ return {{ {panel} }}; }})
+  .directive('pieChart', function () {{ return {{ restrict: 'E', template: function () {{ return '<canvas></canvas>'; }} }}; }});
+""")
+    (root / "app" / "dash.html").write_text(
+        '<div class="col-lg-6" ba-panel ba-panel-title="Revenue" ba-panel-class="medium-panel"><pie-chart></pie-chart></div>\n')
+    return root
+
+
+def test_wrapping_attribute_directive_becomes_attribute_component(tmp_path):
+    m = analyze(_panel_app(tmp_path / "src"))
+    panel, pie = m.units["directive:baPanel"], m.units["directive:pieChart"]
+    assert panel.attribute_component and panel.selector == "[appBaPanel]" and panel.target_ts_path.endswith(".component.ts")
+    assert pie.has_view and not pie.attribute_component and pie.selector == "app-pie-chart"  # template function
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(m, target, RULES)
+    own = orch.render_migrate_prompt(panel)
+    assert "attribute selector `[appBaPanel]`" in own and "<ng-content>" in own and "never set `class`" in own
+    user = orch.render_migrate_prompt(m.units["page:dashPage"])
+    assert "keeping that element's classes" in user and "never a second `class`" in user
+
+
+def test_submit_rejects_duplicate_attributes(tmp_path):
+    from ng_migrator.compiler_loop import duplicate_attributes
+    assert duplicate_attributes('<div class="col-lg-6" appBaPanel class="medium-panel"></div>') == ["<div> class"]
+    assert duplicate_attributes('<div class="a" [class.b]="x" (click)="f(\'>\')" title="a>b"></div><!-- <p a a> -->') == []
+    m = analyze(_panel_app(tmp_path / "src"))
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(m, target, RULES)
+
+    async def go():
+        for _ in range(10):
+            task = await orch.next_task()
+            if task.unit_id == "page:dashPage":
+                break
+            await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+        u = m.units["page:dashPage"]
+        bad = MigratedArtifact(ts_file_path=u.target_ts_path, ts_code=f"export class {u.class_name} {{}}\n",
+                               html_code='<div class="col-lg-6" appBaPanel class="medium-panel"></div>',
+                               public_interface_summary="x")
+        with pytest.raises(ValueError, match="repeats an attribute"):
+            await orch.submit(task.unit_id, task.lease_token, bad)
+
+    asyncio.run(go())
+
+
+def test_resume_reopens_users_of_a_reshaped_dependency(tmp_path):
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(analyze(_panel_app(tmp_path / "old", wrapper=False)), target, RULES, runtime_check=False,
+                                   parity_check=False)
+    asyncio.run(_finish(orch))
+    assert orch.state.results["page:dashPage"].status == UnitStatus.PASSED
+    again = Orchestrator.initialize(analyze(_panel_app(tmp_path / "new", wrapper=True)), target, RULES,
+                                    runtime_check=False, parity_check=False)
+    res = again.state.results
+    assert res["directive:baPanel"].status == UnitStatus.PENDING
+    assert res["page:dashPage"].status == UnitStatus.PENDING  # it uses the panel, whose shape changed

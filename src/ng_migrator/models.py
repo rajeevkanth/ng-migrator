@@ -101,6 +101,11 @@ class MigrationUnit(BaseModel):
     requires: list[str] = Field(default_factory=list)
     # Included partials (ng-include, $uibModal templates in markup) owned by another unit: path -> unit id.
     included_units: dict[str, str] = Field(default_factory=dict)
+    # A directive with a template given as a function (no static template to pair).
+    has_view: bool = False
+    # An attribute directive that renders a template around its element's content (transclude): it becomes
+    # a component with an attribute selector and <ng-content>, and the host keeps its own classes.
+    attribute_component: bool = False
 
 
 class Tier(BaseModel):

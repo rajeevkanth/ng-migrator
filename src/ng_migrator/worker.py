@@ -32,6 +32,7 @@ from .legacy_assets import THEME_DIR, LegacyAssets, scripts_guidance
 from .parity import parity_by_unit, run_parity, summarize as parity_summary, write_report as write_parity_report
 from .smoke import RouteResult, SourceMaps, _full_paths, dist_dir, run_smoke
 from .compiler_loop import (
+    duplicate_attributes,
     append_manual_review,
     append_unowned_errors,
     assign_to_units,
@@ -101,7 +102,7 @@ KIND_GUIDE = {
     UnitKind.PROVIDER: "Collapse provider + $get into an @Injectable root service; configuration becomes an InjectionToken + provider function.",
     UnitKind.CONTROLLER: "Standalone OnPush component. `vm.x` / `$scope.x` state becomes signals; methods become class methods.",
     UnitKind.COMPONENT: "Standalone OnPush component. `bindings` -> input()/output()/model(); `$onInit` -> constructor or effect; `$onDestroy` -> DestroyRef.",
-    UnitKind.DIRECTIVE: "Element directives with templates become standalone components; attribute directives become standalone @Directive with `host` bindings.",
+    UnitKind.DIRECTIVE: "Element directives with templates become standalone components; attribute directives with a template become components with an attribute selector (see Shape); other attribute directives become standalone @Directive with `host` bindings.",
     UnitKind.PAGE: "Routed page: a standalone OnPush component whose template is the legacy route template, translated to Angular control flow. It has no legacy controller; import the child components, directives and pipes it uses (listed in its dependencies) and add only the state the template needs. `ng-controller=\"X\"` blocks become that controller's component element.",
     UnitKind.FILTER: "Standalone pure pipe implementing PipeTransform with precise types.",
     UnitKind.ROUTING: "Export `routes: Routes` from app.routes.ts. Prefer `loadComponent` for routed components; `**` wildcard last. Every route object needs `component`, `loadComponent`, `redirectTo`, `children` or `loadChildren`: one with only path/title/data makes Angular reject the whole route table at startup (NG04014, a blank page) even though it compiles. Use the routes table below; a parent state that only held `<ui-view>` becomes a route with `children` and no component.",
@@ -157,6 +158,20 @@ def _reopen_changed_units(state: RunState, previous: MigrationManifest | None, m
                 r.status, r.repair_attempts, r.last_errors = UnitStatus.PENDING, 0, []
                 r.lease_token = r.lease_kind = r.leased_at = None
                 reopened.append(uid)
+    # Units that use a dependency whose contract changed (path, class, selector, shape) must be redone too.
+    def contract(u: MigrationUnit) -> tuple:
+        return (u.target_ts_path, u.class_name, u.selector, u.attribute_component)
+
+    changed = {uid for uid, u in manifest.units.items()
+               if previous and uid in previous.units and contract(previous.units[uid]) != contract(u)}
+    for uid in sorted(manifest.units):
+        r = state.results.get(uid)
+        if r is None or uid in reopened or not changed & set(manifest.units[uid].internal_deps):
+            continue
+        if r.status != UnitStatus.PENDING:
+            r.status, r.repair_attempts, r.last_errors = UnitStatus.PENDING, 0, []
+            r.lease_token = r.lease_kind = r.leased_at = None
+            reopened.append(uid)
     if reopened:
         first = min(manifest.units[u].tier for u in reopened)
         state.completed_tiers = [t for t in state.completed_tiers if t < first]
@@ -502,6 +517,11 @@ class Orchestrator:
             extra = f", selector `{dep.selector}`" if dep.selector and dep.kind != UnitKind.FILTER else ""
             if dep.kind == UnitKind.FILTER:
                 extra = f", pipe name `{dep.selector}`"
+            if dep.attribute_component:
+                attr = dep.selector.strip("[]") if dep.selector else ""
+                extra += (f". Use it as an attribute on the element the legacy markup put `{kebab(dep.name)}` on: "
+                          f"`<div class=\"(the legacy classes)\" {attr} (inputs)>`, keeping that element's classes; "
+                          "legacy attributes it read become its inputs, never a second `class`")
             status = (" (STUBBED: a placeholder for now, replaced later. Code against its legacy behaviour and this "
                       "interface; it is not a reason to release)") if res and res.status == UnitStatus.STUBBED else ""
             blocks.append(
@@ -552,6 +572,17 @@ class Orchestrator:
                     f"(templateUrl `./{PurePosixPath(_sibling(unit.target_ts_path, '.html')).name}`)."
                 )
         lines.append(f"- Approach: {KIND_GUIDE[unit.kind]}")
+        if unit.attribute_component:
+            attr = unit.selector.strip("[]") if unit.selector else ""
+            lines.append(
+                f"- Shape: a standalone @Component with the attribute selector `{unit.selector}`, used as "
+                f"`<div class=\"...\" {attr} ...>`. The legacy directive is an attribute that renders a template "
+                "around (or into) its element's content: put that template in the component, with `<ng-content>` "
+                "where `ng-transclude` was, so the wrapper markup (headings, bodies) is created inside the host. "
+                "The host keeps the attributes and classes its user wrote (layout classes such as `col-*` live "
+                "there): never set `class`/`className` on the host; add classes with `host: {'[class.x]': ...}` "
+                "or Renderer2.addClass only. Legacy attributes read by the directive (for example "
+                "`ba-panel-title`) become inputs with camelCase names.")
         return "\n".join(lines)
 
     def _context_sections(self, unit: MigrationUnit) -> str:
@@ -839,6 +870,17 @@ class Orchestrator:
                         f"{label}: `{m.group(0).strip()}`: Angular 18 miscompiles `??` and `?.` in a @for track "
                         "expression (runtime ReferenceError: tmp_N_N is not defined). Track a plain property, "
                         "$index, or a method call such as `track trackById($index, item)`."
+                    )
+            templates = [("html_code", artifact.html_code or "")] + [
+                ("inline template", t) for t in re.findall(r"template\s*:\s*`([^`]*)`", ts_code)]
+            for label, code in templates:
+                dups = duplicate_attributes(code)
+                if dups:
+                    raise ValueError(
+                        f"{label}: an element repeats an attribute ({', '.join(dups[:8])}). Only one copy survives, so "
+                        "the other's classes or value are silently lost (e.g. the legacy `col-*` grid classes). Merge "
+                        "them into one attribute; a legacy attribute such as `ba-panel-class` becomes an input of the "
+                        "directive, not a second `class`."
                     )
             if unit.kind == UnitKind.ROUTING:
                 bad = incomplete_routes(ts_code)

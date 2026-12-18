@@ -557,6 +557,7 @@ class Analyzer:
         self._build_route_pages()
         self._follow_includes()
         self._find_requires()
+        self._find_view_shapes()
         self._resolve_dependencies()
         self._skip_unused_views()
         self._assign_tiers()
@@ -928,6 +929,28 @@ class Analyzer:
                     if target and target != u.id and target not in u.requires:
                         u.requires.append(target)
 
+    def _find_view_shapes(self) -> None:
+        """Directives that render a template: element or attribute? An attribute directive with a template and
+        `transclude` (e.g. `<div class="col-lg-6" ba-panel ba-panel-title="x">`) wraps its element's content;
+        Angular needs a component with an attribute selector for that, not a @Directive."""
+        m = self.manifest
+        all_html = "\n".join(self._html.values())
+        for u in sorted(m.units.values(), key=lambda x: x.id):
+            if u.kind != UnitKind.DIRECTIVE or u.inlined:
+                continue
+            src = "\n".join(self._files[sp.file].src[sp.start_byte: sp.end_byte].decode("utf-8", "replace")
+                            for sp in u.spans if sp.file in self._files)
+            has_template = bool(u.template_files or u.inline_template or re.search(r"\btemplate(Url)?\s*:", src))
+            if not has_template:
+                continue
+            u.has_view = True
+            restrict = re.search(r"""\brestrict\s*:\s*['"]([A-Za-z]+)['"]""", src)
+            letters = restrict.group(1).upper() if restrict else "EA"
+            legacy = kebab(u.name)
+            as_element = bool(re.search(rf"<{re.escape(legacy)}(?![\w-])", all_html))
+            if "A" in letters and ("E" not in letters or not as_element):
+                u.attribute_component = True
+
     def _skip_unused_views(self) -> None:
         """A directive or component that no template in the app uses (by element or attribute) and no route
         renders does nothing at runtime: it gets no task."""
@@ -1248,7 +1271,9 @@ def _plan(u: MigrationUnit) -> tuple[str, str, str | None]:
         return f"src/app/{_feature_dir(u, 'pages')}/{kebab(base)}-page.component.ts", f"{pascal(base)}PageComponent", f"app-{kebab(base)}-page"
     if k == UnitKind.DIRECTIVE:
         base = _strip_suffix(u.name, ("Directive",))
-        if u.template_files or u.inline_template:
+        if u.attribute_component:
+            return f"src/app/{_feature_dir(u, 'shared')}/{kebab(base)}.component.ts", f"{pascal(base)}Component", f"[app{pascal(base)}]"
+        if u.template_files or u.inline_template or u.has_view:
             return f"src/app/{_feature_dir(u, 'shared')}/{kebab(base)}.component.ts", f"{pascal(base)}Component", f"app-{kebab(base)}"
         return f"src/app/{_feature_dir(u, 'shared')}/{kebab(base)}.directive.ts", f"{pascal(base)}Directive", f"[app{pascal(base)}]"
     raise ValueError(f"unplanned kind {k}")

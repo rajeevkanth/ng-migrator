@@ -83,6 +83,7 @@ $NG run ../legacy-app --target ../modern-angular-app --dry-run --dump-prompts ./
 $NG run ../legacy-app --target ../modern-angular-app  # Stages 1-2 from the terminal instead of chat
 $NG status --target ../modern-angular-app --watch     # progress
 $NG check --target ../modern-angular-app              # runtime check of the current build, read-only
+$NG parity --target ../modern-angular-app             # compare with the legacy app, writes PARITY.md
 ```
 
 The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume at any time: ask the agent to continue. Asking it to migrate into the same target again re-analyzes and queues only new or changed units. To start over, delete the target folder (or `run ... --reset`).
@@ -100,6 +101,7 @@ The run's state is saved in `<target>/.ng-migrator/`, so you can stop and resume
 | `--skip-install` / `--skip-vitest` | | Skip npm installs or the Vitest setup |
 | `--skip-checks` | | Skip the Node.js / npm-registry preflight that runs before scaffolding |
 | `--no-runtime-check` | Don't load every route in headless Chrome after the final build |
+| `--no-parity` | Don't compare every route with the legacy app after the final build |
 
 ## What "done" means
 
@@ -109,7 +111,16 @@ A run finishes only when the app builds **and** runs: after the final `ng build`
 ng-migrator check --target ./modern-app
 ```
 
-Coverage: routes that render a template with no controller get their own page component, partials pulled in with `ng-include` are part of the including unit, and the legacy `assets/`, `img/`, `images/`, `fonts/`, `media/` and `static/` folders are copied into `public/` with the same URLs. Global stylesheets assembled by the legacy build (for example gulp-injected Sass) are not migrated yet.
+It must also **look and behave like the legacy app**:
+
+- **Global look and feel.** Setup brings over what the legacy build assembled globally:
+  - bower packages are installed into `legacy-vendor/`, and their CSS and scripts (jQuery plugins, chart and map libraries) go into `angular.json`, in dependency order; AngularJS and its plugins are left out.
+  - the Sass theme is compiled (gulp-inject blocks filled, Dart Sass incompatibilities rewritten) into `src/legacy-theme/theme.css`.
+  - vendor image folders, and external fonts and scripts from `index.html`, are copied over.
+  - component hosts that the legacy DOM didn't have (`replace: true` directives, routed views) get `display: contents`.
+- **Parity check.** After the runtime check, the engine serves the legacy app too and compares every route side by side: screenshots and a diff image, text that went missing, elements whose font, colour or position changed, charts or tables that disappeared, and errors only the new app has. Concrete differences go back to Copilot once per unit as "Match the legacy app" repairs. Everything that remains is listed in `PARITY.md`, with the screenshots in `.ng-migrator/parity/`. Run it yourself, read-only, with `ng-migrator parity --target ./modern-app`; turn it off with `run --no-parity`.
+
+Coverage: routes that render a template with no controller get their own page component, partials pulled in with `ng-include` are part of the including unit, and the legacy `assets/`, `img/`, `images/`, `fonts/`, `media/` and `static/` folders are copied into `public/` with the same URLs. LESS stylesheets are not migrated.
 
 Re-running `ng-migrator run` on an existing target resumes: unchanged units keep their results, and only new or changed units are queued.
 

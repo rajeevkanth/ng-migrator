@@ -16,6 +16,7 @@ from . import doctor as doc
 from .analyzer import analyze
 from .models import MigrationManifest
 from .rulebook import default_rules_path
+from .legacy_assets import migrate_global_assets
 from .scaffolder import ScaffoldReport, Scaffolder
 
 
@@ -44,6 +45,7 @@ def prepare(
     skip_checks: bool = False,
     reset: bool = False,
     runtime_check: bool = True,
+    parity_check: bool = True,
     log: Callable[[str], None] = print,
     manifest: MigrationManifest | None = None,
 ) -> Prepared:
@@ -77,9 +79,17 @@ def prepare(
     except RuntimeError as exc:
         raise SetupError(f"Scaffolding failed: {exc}") from exc
 
+    log("Global assets: legacy theme, vendor stylesheets and scripts, vendor images")
+    try:
+        assets = migrate_global_assets(target, manifest, log=log, install=not skip_install)
+        for note in assets.notes:
+            log(f"note: {note.splitlines()[0]}")
+    except Exception as exc:  # the look matters, but the migration can proceed without it
+        log(f"warning: global assets were not migrated: {exc}")
+
     orch = Orchestrator.initialize(
         manifest, target, rules or default_rules_path(), concurrency=concurrency, check=check,
-        max_repairs=max_repairs, reset=reset, runtime_check=runtime_check,
+        max_repairs=max_repairs, reset=reset, runtime_check=runtime_check, parity_check=parity_check,
     )
     last = orch.state.build_history[-1] if orch.state.build_history else ""
     resumed = last if last.startswith("resume:") else None

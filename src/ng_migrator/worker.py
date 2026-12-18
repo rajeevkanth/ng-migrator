@@ -28,6 +28,8 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from .analyzer import EVENT_BUS_ID, kebab, load_manifest, render_unit_source, write_manifest
+from .legacy_assets import THEME_DIR, LegacyAssets, scripts_guidance
+from .parity import parity_by_unit, run_parity, summarize as parity_summary, write_report as write_parity_report
 from .smoke import RouteResult, SourceMaps, _full_paths, dist_dir, run_smoke
 from .compiler_loop import (
     append_manual_review,
@@ -107,6 +109,7 @@ KIND_GUIDE = {
 }
 
 
+PARITY_ROUNDS = 1  # parity repair tasks per unit; what remains is listed in PARITY.md
 MAX_RELEASES = 3  # a task given back this many times is stubbed instead of reissued
 
 TRACK_NULLISH_RE = re.compile(r"@for\s*\([^;)]*;\s*track\s+[^;){]*(?:\?\?|\?\.)[^;){]*")
@@ -276,6 +279,7 @@ class Orchestrator:
         max_repairs: int = 3,
         reset: bool = False,
         runtime_check: bool = True,
+        parity_check: bool = True,
     ) -> "Orchestrator":
         target = target.resolve()
         d = target / STATE_DIR
@@ -288,10 +292,17 @@ class Orchestrator:
         if state_path.exists() and not reset:
             state = RunState.model_validate_json(state_path.read_text(encoding="utf-8"))
             state.concurrency, state.check, state.max_repairs = concurrency, check, max_repairs
-            state.runtime_check = runtime_check
+            state.runtime_check, state.parity_check = runtime_check, parity_check
             reopened = _reopen_changed_units(state, previous, manifest)
             if reopened:
+                state.parity_done = False
                 state.build_history.append(f"resume: {len(reopened)} new or changed unit(s) queued: {', '.join(reopened)}")
+            last = max((t.index for t in manifest.tiers if t.unit_ids), default=None)
+            if parity_check and not state.parity_done and last in state.completed_tiers:
+                # The global assets may be new since the last build: rebuild and compare with the legacy app.
+                state.completed_tiers.remove(last)
+                state.finished = False
+                state.build_history.append(f"resume: tier {last} rebuild queued for the parity check")
         else:
             state = RunState(
                 source_root=manifest.source_root,
@@ -300,6 +311,7 @@ class Orchestrator:
                 check=check,
                 max_repairs=max_repairs,
                 runtime_check=runtime_check,
+                parity_check=parity_check,
                 results={uid: UnitResult(unit_id=uid) for uid in sorted(manifest.units)},
             )
         _atomic_write(state_path, state.model_dump_json(indent=2))
@@ -628,6 +640,9 @@ class Orchestrator:
                 "## Current app.config.ts",
                 f"```ts\n{self._read('src/app/app.config.ts')}\n```",
             ]
+        look = scripts_guidance(self.target)
+        if look and unit.kind not in (UnitKind.ROUTING, UnitKind.EVENT_BUS) and unit.kind.value not in ("constant", "value"):
+            parts += ["## Global styles and scripts", look]
         if self._library:
             parts += ["## Library replacements (package-map.json)", "\n".join(f"- `{k}` -> {v}" for k, v in sorted(self._library.items()))]
         return "\n\n".join(parts)
@@ -682,6 +697,19 @@ class Orchestrator:
                 lang = "html" if rel.endswith(".html") else "scss" if rel.endswith(".scss") else "ts"
                 files.append(f"### {rel}\n```{lang}\n{content.rstrip()}\n```")
         errors = "\n".join(r.last_errors) or "(no errors recorded)"
+        if r.last_errors and all(e.startswith("parity") for e in r.last_errors):
+            return (
+                f"# Match the legacy app: `{unit.id}`\n\n"
+                "The app builds and runs, but the parity check (both apps side by side in headless Chrome, "
+                "1440x900) found that what this unit renders differs from the legacy app. The legacy theme and "
+                "vendor libraries are loaded globally, so most differences come from markup: restore the legacy "
+                "element structure, wrapper elements and class names from the legacy template below, and the "
+                "legacy behaviour (initial state, data shown, widgets created). Keep the planned file path, "
+                "exported name and selector. Call `submit_artifact` with the complete artifact. If a difference "
+                "cannot be fixed in this unit, say so in `public_interface_summary` comments.\n\n"
+                f"## Differences\n```text\n{errors}\n```\n\n## Current files\n" + "\n\n".join(files)
+                + "\n\n# Original migration context\n\n" + self._context_sections(unit)
+            )
         return (
             f"# Repair `{unit.id}` (attempt {r.repair_attempts + 1} of {self.state.max_repairs})\n\n"
             "The last build failed with these errors in files this unit owns. Fix the root cause and call "
@@ -781,6 +809,8 @@ class Orchestrator:
         owner = owners.get(path)
         if owner and owner != unit.id:
             raise ValueError(f"{path} belongs to {owner}; import it instead of overwriting it")
+        if path.startswith(THEME_DIR + "/"):
+            raise ValueError(f"{path} is the engine-migrated legacy theme; style the component in its own scss")
         if path in ENGINE_OWNED_FILES and unit.kind not in (UnitKind.APP_ROOT, UnitKind.ROUTING):
             raise ValueError(f"{path} is engine-owned; only the app root unit may replace it")
         if path in {u.target_ts_path for u in self.manifest.units.values() if u.id != unit.id}:
@@ -900,6 +930,14 @@ class Orchestrator:
                     if diags:
                         result = result.model_copy(update={"ok": False, "diagnostics": diags})
 
+            if result.ok and tier.index == last_tier and self.state.parity_check and not self.state.parity_done:
+                queued = await self._parity(summary)
+                if queued:
+                    self.save()
+                    return {**summary, "ok": False, "repair": sorted(queued),
+                            "message": f"The app builds and runs, but {len(queued)} unit(s) look or behave differently "
+                                       "from the legacy app (PARITY.md). Repair tasks are queued; call next_task."}
+
             if result.ok:
                 for uid, r in self.state.results.items():
                     if r.status == UnitStatus.GENERATED and self.manifest.units[uid].tier <= tier.index:
@@ -953,6 +991,33 @@ class Orchestrator:
                 "message": "Build failed. Repair tasks are queued; call next_task (in parallel subagents if available).",
                 "repair": repair, "stubbed": stubbed, "unowned_errors": unowned_text[:20],
             }
+
+    async def _parity(self, summary: dict) -> dict[str, list[str]]:
+        """Compare every route with the legacy app, write PARITY.md and queue one repair round per unit."""
+        results, note = await run_parity(self.target, self.manifest)
+        summary["parity_check"] = note
+        self.state.build_history.append(f"tier {self.state.current_tier}: {note}")
+        queued: dict[str, list[str]] = {}
+        if results is not None:
+            summary["parity"] = parity_summary(results)
+            for uid, lines in sorted(parity_by_unit(results).items()):
+                r = self.state.results.get(uid)
+                unit = self.manifest.units.get(uid)
+                if r is None or unit is None or unit.inlined or r.status not in (UnitStatus.PASSED, UnitStatus.GENERATED):
+                    continue
+                if r.parity_rounds >= PARITY_ROUNDS:
+                    continue
+                r.parity_rounds += 1
+                r.repair_attempts = 0  # a full repair budget for any compile break the changes cause
+                r.last_errors = lines
+                r.status = UnitStatus.NEEDS_REPAIR
+                queued[uid] = lines
+        write_parity_report(self.target, results, note, LegacyAssets.load(self.target), queued)
+        if queued:
+            self.state.build_history.append(f"tier {self.state.current_tier}: parity: {len(queued)} unit(s) sent back")
+        else:
+            self.state.parity_done = True
+        return queued
 
     def _stub(self, uid: str, note: str | None = None) -> None:
         unit = self.manifest.units[uid]

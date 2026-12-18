@@ -207,6 +207,7 @@ class UnitResult(BaseModel):
     public_interface_summary: str = ""
     repair_attempts: int = 0
     releases: int = 0  # times an agent gave the task back without submitting
+    parity_rounds: int = 0  # repair tasks queued because the unit differs from the legacy app
     last_errors: list[str] = Field(default_factory=list)
     lease_token: str | None = None
     lease_kind: str | None = None  # "migrate" | "repair"
@@ -227,6 +228,8 @@ class RunState(BaseModel):
     completed_tiers: list[int] = Field(default_factory=list)
     build_history: list[str] = Field(default_factory=list)  # short summaries
     runtime_check: bool = True  # after the final build, load every route in headless Chrome
+    parity_check: bool = True  # then compare every route with the legacy app (PARITY.md)
+    parity_done: bool = False
     finished: bool = False
 
 

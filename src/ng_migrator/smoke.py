@@ -142,6 +142,19 @@ class _SpaHandler(SimpleHTTPRequestHandler):
     def log_message(self, *args) -> None:  # quiet
         pass
 
+    roots: list[str] = []
+
+    def translate_path(self, path: str) -> str:
+        """The first root that has the file wins (the legacy app is served from several folders)."""
+        first = None
+        for root in self.roots or [self.directory]:
+            self.directory = root
+            local = super().translate_path(path)
+            first = first or local
+            if Path(local).exists():
+                return local
+        return first
+
     def send_head(self):
         local = Path(self.translate_path(self.path))
         if not local.exists() and "." not in Path(self.path.split("?")[0]).name:
@@ -149,12 +162,19 @@ class _SpaHandler(SimpleHTTPRequestHandler):
         return super().send_head()
 
 
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 256  # a legacy page requests 100+ scripts at once; the default backlog (5) drops some
+    daemon_threads = True
+
+
 class StaticServer:
     """Serves the build output on 127.0.0.1 with an index.html fallback, in a background thread."""
 
-    def __init__(self, root: Path):
-        handler = functools.partial(_SpaHandler, directory=str(root))
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    def __init__(self, root: Path | list[Path]):
+        roots = [str(r) for r in (root if isinstance(root, list) else [root])]
+        handler = type("_Handler", (_SpaHandler,), {"roots": roots})
+        handler = functools.partial(handler, directory=roots[0])
+        self.httpd = _Server(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property

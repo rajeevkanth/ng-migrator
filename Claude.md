@@ -37,6 +37,8 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 │   ├── setup_run.py      # Stages 1-2 as prepare(): shared by `run` and the background start_migration tool
 │   ├── doctor.py         # Preflight: Node/npm versions, npm + PyPI registry reachability, mirror discovery (uv.toml / env)
 │   ├── smoke.py          # Runtime check: serve the build, load every legacy route in headless Chrome (CDP over a pipe), source maps -> units
+│   ├── legacy_assets.py  # Global look and feel: bower vendor CSS/JS -> angular.json, Sass theme -> src/legacy-theme/theme.css, vendor images, servable legacy copy
+│   ├── parity.py         # Parity check: legacy app vs new app per route (screenshots, diff, text, styles, content), PARITY.md, findings -> units
 │   ├── toolchain.py      # Finds npx when the editor's PATH lacks nvm/Volta/fnm/Homebrew (NG_MIGRATOR_NODE_BIN override)
 │   ├── launcher.py       # How configs launch the tool: uvx from git / PyPI, or the local executable (PEP 610 detection)
 │   └── models.py         # Pydantic: manifest, units, MigratedArtifact, WorkTask, RunState, diagnostics
@@ -79,6 +81,15 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 3. Vitest via `ng add @analogjs/vitest-angular`. A failure here is only a warning.
 4. `package-map.json` (legacy library → replacement, with pins compatible with Angular 18), then `npm install`.
 5. An engine-owned `src/app/app.config.ts` with `provideRouter(routes, withComponentInputBinding())` and `provideHttpClient(withFetch())`.
+6. Global assets (`legacy_assets.py`, run by `prepare()` after scaffolding). Failures here become notes in `PARITY.md`, not errors.
+   - The legacy `bower.json` is installed into `<target>/legacy-vendor/`; packages that no longer resolve are dropped and noted.
+   - Main files are ordered as wiredep orders them, honouring `overrides` and the build's wiredep `exclude`; `require.js` is always left out. CSS goes to angular.json `styles` and JS to `scripts`. AngularJS and its plugins are left out.
+   - The Sass theme entry (the file with `// injector`, else main/app/styles) is copied to `src/legacy-theme/sass/`. The injector is filled with partials no other file imports. Errors are fixed by an iterative loop (colour arithmetic → `ngm-color-math`, otherwise the line is removed and noted). It compiles with the workspace's `sass` to `theme.css`, with url()s made absolute.
+   - gulp tasks that copy from bower_components (vendor images) are copied to `public/`.
+   - External `<link>`/`<script>` tags from the legacy index.html go into the new one.
+   - `hosts.css` gives `display: contents` to hosts of `replace: true` directives and routed units.
+   - `.ng-migrator/legacy-serve/index.html` gets the bower and inject blocks filled, so the legacy app can be served for parity.
+   - `src/legacy-theme/` is engine-owned: submits can't write there.
 
 ### Stage 3: Generation by Copilot (`rulebook.py`, `worker.py`, `mcp_server.py`)
 - **Rulebook sanitizer:** removes the front matter, "Migration paths", C-001 and C-003 to C-007, "Decision tree", "Common ngUpgrade gotchas", "References", and anything else whose heading matches hybrid, ngUpgrade or big-bang patterns. Code fences are respected. It then prepends the engine contract and appends this override:
@@ -107,6 +118,12 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
   - The broken attempt is preserved under `.ng-migrator/broken/`, and full diagnostics are appended to `MANUAL_REVIEW.md`. The pipeline continues.
 - **Unrepairable errors:** errors in files no unit owns are logged to `MANUAL_REVIEW.md` and the tier is completed. A failed build with no parseable diagnostics does not advance the tier.
 - **Runtime check:** after the last tier's `ng build` passes, `smoke.py` serves the build output and opens every legacy leaf route in headless Chrome. Console errors, uncaught exceptions, routes that don't render their expected component and empty components become `RUNTIME` diagnostics, mapped to units through the dev build's source maps (else: route config → routing unit, missing root provider → app root, error on every route → app root, otherwise the route's unit). They go through the same repair/stub loop. 404s go to `MANUAL_REVIEW.md`. Off with `run --no-runtime-check`; skipped (with a note) when no Chrome/Chromium/Edge is found or on Windows.
+- **Parity check:** when the runtime check is clean, `parity.py` serves the legacy app and the build side by side and loads every route in both.
+  - The legacy app is served from an overlay of `legacy-serve/`, `legacy-vendor/`, the source tree and `public/`. Each page waits at least 8 s, because preloaders hold the page.
+  - Findings per route: screen share that differs (canvas diff in Chrome), legacy text missing (numbers ignored), same-text elements whose font, weight, colour, background, left edge or width changed (attributed to the innermost new component host), lost content kinds, and errors only the new app has.
+  - Actionable findings become one "Match the legacy app" repair per unit (`PARITY_ROUNDS`, `UnitResult.parity_rounds`; `repair_attempts` is reset). The rest go to `PARITY.md`.
+  - On resume, a finished run without `parity_done` rebuilds its last tier so parity runs.
+  - Off with `run --no-parity`.
 - **Submit-time checks:** a routing unit whose route objects have `path` but no `component`/`loadComponent`/`redirectTo`/`children`/`loadChildren` is rejected (it compiles but Angular rejects the table at startup, NG04014). `@for` `track` expressions with `??` or `?.` are rejected (Angular 18 miscompiles them: `tmp_N_N is not defined`). A `templateUrl` without `html_code` is rejected; a referenced sibling `.scss` without `scss_code` is written empty.
 - **Engine-handled units:** a directive that only loads the HTML file its attribute names (`templateUrl: (el, attrs) => attrs.x`, e.g. `include-with-scope`) gets `inlined` set by the analyzer: its static uses are pasted into the including unit's templates, dependents don't depend on it, and the queue marks it passed without a Copilot task.
 - **Release limit:** a task given back with `release_task` 3 times (`MAX_RELEASES`) is stubbed and logged to `MANUAL_REVIEW.md`, so one unit can't block the queue.
@@ -129,6 +146,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - `ng-migrator status --target <dir> [--watch]`: rich progress bars per tier, plus in-flight tasks, repairs used, stubs and build history.
 - `ng-migrator build --target <dir>`: runs the current tier's build from the terminal.
 - `ng-migrator check --target <dir>`: read-only runtime check of the current build output (every route in headless Chrome).
+- `ng-migrator parity --target <dir>`: read-only comparison with the legacy app; writes `PARITY.md`.
 - `ng-migrator doctor`: checks Node.js >= 18.19, npm, and whether the npm registry and the PyPI index (from `UV_DEFAULT_INDEX`, `UV_INDEX_URL`, `PIP_INDEX_URL` or `~/.config/uv/uv.toml`) are reachable. Corporate networks often block the public registries; the hints point at a mirror. `run` runs the Node/npm part before scaffolding unless `--skip-checks` is given.
 - `ng-migrator mcp`: the stdio MCP server that VS Code launches.
 - `ng-migrator copilot-setup [--workspace DIR | --global [--user-dir DIR]] [--source auto|git|pypi|local] [--git-url URL] [--pin] [--force]`: writes the agent file and both MCP config formats. With `--global` it writes the agent to the VS Code user profile (`<User>/prompts/ng-migrator.agent.md`) and to `~/.copilot/agents/` (`$COPILOT_HOME`; Copilot agent-host sessions don't read the profile's prompts folder) and merges the server into `<User>/mcp.json` (JSONC with comments is backed up to `mcp.json.bak` before rewriting), so the agent is available in every workspace. In `auto` mode it detects the install from `direct_url.json`: a Git install yields `uvx --from git+<url> ng-migrator`, an index install yields `uvx ng-migrator`, and an editable install yields the absolute `.venv` path. Configs generated from a Git or PyPI install are portable and can be committed.

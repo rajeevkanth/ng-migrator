@@ -104,6 +104,7 @@ def run(
     reset: bool = typer.Option(False, "--reset", help="Discard previous run state in the target"),
     skip_checks: bool = typer.Option(False, "--skip-checks", help="Skip the Node/npm-registry preflight before scaffolding"),
     no_runtime_check: bool = typer.Option(False, "--no-runtime-check", help="Do not load every route in headless Chrome after the final build"),
+    no_parity: bool = typer.Option(False, "--no-parity", help="Do not compare every route with the legacy app after the final build"),
 ) -> None:
     """Stages 1-2 and queue setup. Generation and self-healing (stages 3-4) are then driven by the
     `ng-migrator` Copilot agent through the MCP server."""
@@ -145,7 +146,7 @@ def run(
         prepared = prepare(
             source_dir, target, rules=rules, concurrency=concurrency, check=check, max_repairs=max_repairs,
             skip_install=skip_install, skip_vitest=skip_vitest, skip_checks=True, reset=reset,
-            runtime_check=not no_runtime_check, log=lambda s: console.print(f"[dim]{escape(s)}[/]"), manifest=m,
+            runtime_check=not no_runtime_check, parity_check=not no_parity, log=lambda s: console.print(f"[dim]{escape(s)}[/]"), manifest=m,
         )
     except SetupError as exc:
         console.print(f"[red]{escape(str(exc))}[/]")
@@ -237,6 +238,29 @@ def build(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-
 
     result = asyncio.run(Orchestrator(target).build())
     console.print_json(json.dumps(result))
+
+
+@app.command("parity")
+def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t")) -> None:
+    """Compare every route of the built app with the legacy app (headless Chrome) and write PARITY.md.
+    Read-only for the run state: run `ng build` first."""
+    from .analyzer import load_manifest
+    from .legacy_assets import LegacyAssets
+    from .parity import run_parity, write_report
+
+    target = target.resolve()
+    manifest = load_manifest(target / ".ng-migrator" / "manifest.json")
+    with console.status("Loading every route in both apps..."):
+        results, note = asyncio.run(run_parity(target, manifest))
+    path = write_report(target, results, note, LegacyAssets.load(target))
+    console.print(note)
+    if results:
+        table = Table("Route", "Screen differs", "Legacy text found", "Differences")
+        for r in results:
+            n = len([f for f in r.findings if f.actionable])
+            table.add_row(r.route.path, f"{r.changed:.0%}", f"{r.text_match:.0%}", str(n))
+        console.print(table)
+    console.print(f"Report: {path}")
 
 
 @app.command("check")
@@ -364,13 +388,15 @@ Call `next_task(target_dir)` and act on `kind`:
 - `build`: call `run_build(target_dir)`. Then tell the user in one line: tier, pass/fail, repairs
   queued, units stubbed. After the last tier, `run_build` also loads every route of the app in
   headless Chrome (`runtime_check` in the result); console errors, empty pages and routes that do not
-  render their component come back as `repair` tasks like compile errors do. A passing build is not
-  the finish line: keep calling `next_task` until it returns `done`.
+  render their component come back as `repair` tasks like compile errors do. It then compares every
+  route with the legacy app side by side (`parity_check`) and writes `PARITY.md`; units that look or
+  behave differently come back once as `repair` tasks titled "Match the legacy app". A passing build is
+  not the finish line: keep calling `next_task` until it returns `done`.
 - `wait`: other workers hold leases. If you started subagents, wait for them. If none of your
   subagents is working on the listed in-flight units (they were leased in an earlier chat, or before
   your context was summarized), call `reclaim_tasks(target_dir)`, then `next_task` again.
 - `done`: call `status(target_dir)`, summarize the result, and point to `MANUAL_REVIEW.md` if any
-  units were stubbed.
+  units were stubbed, and to `PARITY.md` for the remaining differences from the legacy app.
 
 ## 3. Parallelism
 Units in one wave are independent. If you can run subagents, start up to the configured concurrency
@@ -398,6 +424,12 @@ Only the coordinator starts subagents; workers never do.
     task's route table): port them as they are.
 - `repair` errors marked `runtime error` happened in the browser, not the compiler: read the route,
   message and source line, and fix the behaviour (missing provider, bad template expression, empty view).
+- The legacy theme CSS and vendor libraries (jQuery plugins, chart and map libraries) are loaded
+  globally, as in the legacy app. Keep the legacy markup structure, wrapper elements and class names so
+  the theme styles your component the same way; use library globals as the legacy code does.
+- "Match the legacy app" repairs list concrete differences (missing text, font/colour/position of an
+  element, missing charts or tables, errors only the new app has). Fix them in the markup and
+  behaviour; do not restyle with new CSS what the legacy theme already styles.
 - `public_interface_summary` must be declaration-only TypeScript (no bodies), because dependent
   units see only this summary.
 - Never edit `<target>/.ng-migrator/` or write files in the target with your own edit tools.

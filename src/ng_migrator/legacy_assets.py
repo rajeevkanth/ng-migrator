@@ -311,12 +311,33 @@ def fill_injector(entry: Path) -> str:
         return text
     base = entry.parent
     files = [p for p in sorted(base.rglob("*.scss")) if p != entry]
-    imported: set[Path] = set()
-    for f in files + [entry]:
-        for name in _imports(f.read_text(encoding="utf-8", errors="replace")):
+
+    def imports_of(f: Path) -> set[Path]:
+        out = set()
+        src = f.read_text(encoding="utf-8", errors="replace")
+        if f == entry.resolve():  # what a previous fill put between the injector tags does not count
+            src = re.sub(r"// injector.*?// endinjector", "", src, flags=re.S)
+        for name in _imports(src):
             r = _resolve_scss(name, f.parent, [base])
             if r:
-                imported.add(r.resolve())
+                out.add(r.resolve())
+        return out
+
+    # Only what the entry itself loads (directly or through other files) and what partials import counts:
+    # another entry such as auth.scss importing theme/_layout.scss does not keep it out of main.scss.
+    imported: set[Path] = set()
+    todo, seen = [entry.resolve()], set()
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        found = imports_of(f)
+        imported |= found
+        todo += [g for g in found if not g.name.startswith("_")]
+    for f in files:
+        if f.name.startswith("_"):
+            imported |= imports_of(f)
     partials = [p for p in files if p.name.startswith("_") and p.resolve() not in imported]
     lines = [f'@import "{p.relative_to(base).as_posix()}";' for p in partials]
     return re.sub(r"// injector.*?// endinjector", lambda _: "// injector\n" + "\n".join(lines) + "\n// endinjector",

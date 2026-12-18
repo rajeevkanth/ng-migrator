@@ -103,7 +103,11 @@ KIND_GUIDE = {
     UnitKind.PROVIDER: "Collapse provider + $get into an @Injectable root service; configuration becomes an InjectionToken + provider function.",
     UnitKind.CONTROLLER: "Standalone OnPush component. `vm.x` / `$scope.x` state becomes signals; methods become class methods.",
     UnitKind.COMPONENT: "Standalone OnPush component. `bindings` -> input()/output()/model(); `$onInit` -> constructor or effect; `$onDestroy` -> DestroyRef.",
-    UnitKind.DIRECTIVE: "Element directives with templates become standalone components; attribute directives with a template become components with an attribute selector (see Shape); other attribute directives become standalone @Directive with `host` bindings.",
+    UnitKind.DIRECTIVE: "Element directives with templates become standalone components; attribute directives with a template become components with an attribute selector (see Shape); other attribute directives become standalone @Directive with `host` bindings. "
+                         "A component's host element has no box of its own (Angular hosts are inline; routed and `replace` "
+                         "hosts are `display: contents`), so its clientHeight/offsetWidth are 0: where the legacy link function "
+                         "measured or styled `element[0]` or `element[0].childNodes[0]` (the template root), use a `@ViewChild` "
+                         "on that template element instead of the host, and read sizes in ngAfterViewInit or later.",
     UnitKind.PAGE: "Routed page: a standalone OnPush component whose template is the legacy route template, translated to Angular control flow. It has no legacy controller; import the child components, directives and pipes it uses (listed in its dependencies) and add only the state the template needs. `ng-controller=\"X\"` blocks become that controller's component element.",
     UnitKind.FILTER: "Standalone pure pipe implementing PipeTransform with precise types.",
     UnitKind.ROUTING: "Export `routes: Routes` from app.routes.ts. Prefer `loadComponent` for routed components; `**` wildcard last. Every route object needs `component`, `loadComponent`, `redirectTo`, `children` or `loadChildren`: one with only path/title/data makes Angular reject the whole route table at startup (NG04014, a blank page) even though it compiles. Use the routes table below; a parent state that only held `<ui-view>` becomes a route with `children` and no component.",

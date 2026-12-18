@@ -81,9 +81,12 @@ def test_injector_imports_partials_no_one_else_imports(tmp_path):
     (s / "theme" / "conf" / "_variables.scss").write_text("$c: red;\n")
     (s / "theme" / "_buttons.scss").write_text(".btn { color: $c; }\n")
     (s / "_layout.scss").write_text("body { margin: 0; }\n")
+    (s / "auth.scss").write_text("@import 'common';\n@import '_layout.scss';\n")  # another entry
     out = fill_injector(s / "main.scss")
     assert '@import "_layout.scss";' in out and '@import "theme/_buttons.scss";' in out
     assert "variables" not in out.split("// injector")[1]
+    (s / "main.scss").write_text(out)  # filling again gives the same list
+    assert fill_injector(s / "main.scss") == out
 
 
 def test_sass_color_arithmetic_is_rewritten(tmp_path):

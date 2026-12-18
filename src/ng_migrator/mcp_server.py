@@ -12,7 +12,7 @@ get_rulebook(target_dir)            The sanitized Angular 18 rulebook (load once
 next_task(target_dir)               migrate | repair | build | wait | done.
 submit_artifact(...)                Hand back generated code for a leased unit.
 release_task(...)                   Give a lease back without submitting.
-run_build(target_dir)               Tier build + error mapping + repair queueing + stubs.
+run_build(target_dir)               Tier build + checks in the background; answers within ~45 s (poll while running).
 status(target_dir)                  Progress per tier.
 """
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -28,6 +29,7 @@ from .analyzer import analyze as run_analysis
 from .analyzer import summarize
 from .models import GeneratedFile, MigratedArtifact
 from .setup_run import SetupJob
+from .models import TaskKind, WorkTask
 from .worker import Orchestrator
 
 INSTRUCTIONS = """\
@@ -35,7 +37,7 @@ ng-migrator migrates an AngularJS 1.x codebase into a new standalone Angular 18 
 You (the agent) write the Angular code; the server plans the work, writes files and compiles.
 Start: start_migration(source_dir, target_dir), then setup_status until state is ready.
 Loop: next_task -> (migrate|repair: write code, submit_artifact) | (build: run_build) |
-(wait: let in-flight subagents finish) | (done: report). Load get_rulebook once and follow it.
+(wait: let in-flight subagents finish) | (done: report).\nrun_build answers `state: running` while it works: call it again until the result arrives. Load get_rulebook once and follow it.
 """
 
 server = MCPServer(name="ng-migrator", instructions=INSTRUCTIONS)
@@ -140,7 +142,12 @@ def get_rulebook(target_dir: str) -> str:
 async def next_task(target_dir: str) -> str:
     """Lease the next unit of work. Returns JSON with `kind`:
     migrate/repair -> follow `instructions`, then call submit_artifact with unit_id and lease_token;
-    build -> call run_build; wait -> other tasks are in flight, finish yours first; done -> report."""
+    build -> call run_build; wait -> other tasks are in flight, finish yours first (or, while a build
+    runs, call run_build to follow it); done -> report."""
+    job = _builds.get(_key(target_dir))
+    if job is not None and not job.task.done():
+        return WorkTask(kind=TaskKind.WAIT, message=f"A build is running ({job.report()['step']}). Call run_build "
+                        "to follow it; it answers within a minute each time.").model_dump_json(indent=2, exclude_none=True)
     task = await _orch(target_dir).next_task()
     return task.model_dump_json(indent=2, exclude_none=True)
 
@@ -192,13 +199,45 @@ async def release_task(target_dir: str, unit_id: str, lease_token: str, reason: 
     return await _orch(target_dir).release(unit_id, lease_token, reason)
 
 
+class BuildJob:
+    """A build (plus the runtime and parity checks after the last tier) running in the background, so no
+    single tool call has to outlast the client's timeout."""
+
+    def __init__(self, orch: Orchestrator):
+        self.orch = orch
+        self.started = time.monotonic()
+        self.task = asyncio.create_task(orch.build())
+
+    def report(self) -> dict:
+        return {"state": "running", "step": self.orch.progress or "starting",
+                "elapsed_s": int(time.monotonic() - self.started)}
+
+
+_builds: dict[str, BuildJob] = {}
+BUILD_POLL_S = 45
+
+
 @server.tool()
 async def run_build(target_dir: str) -> str:
     """Compile the workspace for the current tier (`ng build`, or `tsc --noEmit` for intermediate
-    tiers if configured). On failure, errors are mapped to their units and repair tasks are queued;
-    units that exhausted their repair attempts are replaced with compiling TODO stubs and logged in
-    MANUAL_REVIEW.md. Can take a few minutes."""
-    return json.dumps(await _orch(target_dir).build(), indent=2)
+    tiers if configured); after the last tier also load every route (runtime check) and compare it with
+    the legacy app (parity check). On failure, errors are mapped to their units and repair tasks are
+    queued; units that exhausted their repair attempts are replaced with compiling TODO stubs and logged
+    in MANUAL_REVIEW.md. The work runs in the background: this answers within ~45 seconds, either with
+    the result or with `state: running` and the current `step`. While it is running, call run_build
+    again (it resumes waiting, it does not start another build) until the result comes back."""
+    key = _key(target_dir)
+    job = _builds.get(key)
+    if job is None:
+        job = _builds[key] = BuildJob(_orch(target_dir))
+    done, _ = await asyncio.wait({job.task}, timeout=BUILD_POLL_S)
+    if not done:
+        return json.dumps({**job.report(), "next": "call run_build again to keep waiting"}, indent=2)
+    _builds.pop(key, None)
+    try:
+        return json.dumps(job.task.result(), indent=2)
+    except Exception as exc:  # report it; the next run_build starts a fresh build
+        return json.dumps({"ok": False, "message": f"the build failed to run: {exc}"}, indent=2)
 
 
 @server.tool()

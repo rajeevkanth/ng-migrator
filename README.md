@@ -137,7 +137,7 @@ Re-running `ng-migrator run` on an existing target resumes: unchanged units keep
 | `submit_artifact(...)` | Code for a leased unit: `ts_code`, `html_code`, `scss_code`, `spec_code`, `public_interface_summary`, `additional_files` |
 | `release_task(...)` | Hand a lease back |
 | `reclaim_tasks(target_dir)` | Free leases held by an earlier chat (also done by `start_migration` on resume) |
-| `run_build(target_dir)` | Tier build, error mapping, repair queueing and stubs |
+| `run_build(target_dir)` | Tier build, error mapping, repair queueing and stubs; after the last tier, the runtime and parity checks. Runs in the background: each call answers within about 45 s with the result or `state: running`, so call it again until the result arrives |
 | `status(target_dir)` | Progress |
 
 The engine enforces planned file paths and exported names, because downstream tiers import them before they exist. It refuses writes outside `src/` and won't let a unit overwrite a file owned by another unit.

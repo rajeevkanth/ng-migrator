@@ -158,7 +158,7 @@ Python 3.11+, built with `typer` + `rich` (CLI), `pydantic` (schemas), `tree-sit
 - `ng-migrator mcp`: the stdio MCP server that VS Code launches.
 - `ng-migrator copilot-setup [--workspace DIR | --global [--user-dir DIR]] [--source auto|git|pypi|local] [--git-url URL] [--pin] [--force]`: writes the agent file and both MCP config formats. With `--global` it writes the agent to the VS Code user profile (`<User>/prompts/ng-migrator.agent.md`) and to `~/.copilot/agents/` (`$COPILOT_HOME`; Copilot agent-host sessions don't read the profile's prompts folder) and merges the server into `<User>/mcp.json` (JSONC with comments is backed up to `mcp.json.bak` before rewriting), so the agent is available in every workspace. In `auto` mode it detects the install from `direct_url.json`: a Git install yields `uvx --from git+<url> ng-migrator`, an index install yields `uvx ng-migrator`, and an editable install yields the absolute `.venv` path. Configs generated from a Git or PyPI install are portable and can be committed.
 
-MCP tools: `start_migration` (Stages 1-2 in a background thread) and `setup_status` (long-polls its log), `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `reclaim_tasks`, `run_build`, `status`.
+MCP tools: `start_migration` (Stages 1-2 in a background thread) and `setup_status` (long-polls its log), `run_build` (the build and the runtime/parity checks run as a background task; each call waits up to `BUILD_POLL_S` = 45 s and answers the result or `state: running` with `Orchestrator.progress`, and `next_task` answers `wait` meanwhile, so no tool call outlasts the client's timeout), `analyze`, `get_rulebook`, `next_task`, `submit_artifact`, `release_task`, `reclaim_tasks`, `status`.
 
 ---
 

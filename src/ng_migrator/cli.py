@@ -385,8 +385,11 @@ Call `next_task(target_dir)` and act on `kind`:
   If it returns `ok: false`, fix the problem and submit again with the same lease. If you truly
   cannot do the unit, call `release_task` with a reason; a task released 3 times is replaced with a
   compiling stub and listed in MANUAL_REVIEW.md, so prefer submitting your best faithful attempt.
-- `build`: call `run_build(target_dir)`. Then tell the user in one line: tier, pass/fail, repairs
-  queued, units stubbed. After the last tier, `run_build` also loads every route of the app in
+- `build`: call `run_build(target_dir)`. The build and its checks run in the background: if the answer
+  has `"state": "running"`, tell the user the `step` and call `run_build` again (it resumes waiting; it
+  never starts a second build). The last tier's checks take several minutes, so expect many such
+  answers; never give up or ask for a longer timeout. When the result arrives, tell the user in one
+  line: tier, pass/fail, repairs queued, units stubbed. After the last tier, `run_build` also loads every route of the app in
   headless Chrome (`runtime_check` in the result); console errors, empty pages and routes that do not
   render their component come back as `repair` tasks like compile errors do. It then compares every
   route with the legacy app side by side (`parity_check`) and writes `PARITY.md`; units that look or

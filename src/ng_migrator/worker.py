@@ -280,6 +280,7 @@ class Orchestrator:
         self.state = RunState.model_validate_json((self.dir / "state.json").read_text(encoding="utf-8"))
         self.source_root = Path(self.state.source_root)
         self.lock = asyncio.Lock()
+        self.progress = ""  # what build() is doing right now (shown while run_build is polled)
         self._library = library_guidance(self.target, self.manifest)
         self.loaded_mtime = (self.dir / "state.json").stat().st_mtime_ns
 
@@ -989,10 +990,12 @@ class Orchestrator:
 
             last_tier = max(t.index for t in self.manifest.tiers if t.unit_ids)
             mode = "ng" if tier.index == last_tier else self.state.check
+            self.progress = f"tier {tier.index}: {'ng build' if mode == 'ng' else 'tsc --noEmit'}"
             result = await run_build(self.target, mode)
             summary = {"tier": tier.index, "command": result.command, "exit_code": result.exit_code}
 
             if result.ok and tier.index == last_tier and self.state.runtime_check:
+                self.progress = f"tier {tier.index}: runtime check (every route in headless Chrome)"
                 runtime, note = await run_smoke(self.target, self.manifest)
                 summary["runtime_check"] = note
                 self.state.build_history.append(f"tier {tier.index}: {note}")
@@ -1002,6 +1005,8 @@ class Orchestrator:
                         result = result.model_copy(update={"ok": False, "diagnostics": diags})
 
             if result.ok and tier.index == last_tier and self.state.parity_check and not self.state.parity_done:
+                self.progress = (f"tier {tier.index}: parity check (every route in the legacy and the new app, "
+                                 "4 viewports; several minutes)")
                 queued = await self._parity(summary)
                 if queued:
                     self.save()

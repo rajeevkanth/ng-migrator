@@ -621,3 +621,30 @@ def test_resume_reopens_users_of_a_reshaped_dependency(tmp_path):
     res = again.state.results
     assert res["directive:baPanel"].status == UnitStatus.PENDING
     assert res["page:dashPage"].status == UnitStatus.PENDING  # it uses the panel, whose shape changed
+
+
+async def test_run_build_runs_in_the_background_and_is_polled(tmp_path, monkeypatch):
+    from ng_migrator import mcp_server
+
+    src = _gaps_app(tmp_path / "src")
+    m = analyze(src)
+    target = tmp_path / "out"
+    Orchestrator.initialize(m, target, RULES)
+    gate = asyncio.Event()
+
+    async def slow_build(self):
+        self.progress = "tier 4: parity check"
+        await gate.wait()
+        return {"ok": True, "tier": 4}
+
+    monkeypatch.setattr(Orchestrator, "build", slow_build)
+    monkeypatch.setattr(mcp_server, "BUILD_POLL_S", 0.2)
+    first = json.loads(await mcp_server.run_build(str(target)))
+    assert first["state"] == "running" and first["step"] == "tier 4: parity check"
+    waiting = json.loads(await mcp_server.next_task(str(target)))
+    assert waiting["kind"] == "wait" and "run_build" in waiting["message"]
+    again = json.loads(await mcp_server.run_build(str(target)))  # resumes waiting on the same build
+    assert again["state"] == "running" and len(mcp_server._builds) == 1
+    gate.set()
+    assert json.loads(await mcp_server.run_build(str(target))) == {"ok": True, "tier": 4}
+    assert not mcp_server._builds

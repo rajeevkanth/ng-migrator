@@ -506,10 +506,11 @@ async def run_parity(target: Path, manifest: MigrationManifest) -> tuple[list[Ro
         async with Chrome(chrome) as browser:
             async def one(check: RouteCheck) -> RouteParity:
                 async with sem:
-                    old = await visit_page(browser, legacy_url(legacy.base_url, check.path, assets.legacy_url_mode),
-                                           "legacy", probes={"dom": old_probe}, viewports=VIEWPORTS)
-                    nu = await visit_page(browser, new.base_url + check.path, "new", probes={"dom": nu_probe},
-                                          viewports=VIEWPORTS, boxes=nu_boxes)
+                    old, nu = await asyncio.gather(
+                        visit_page(browser, legacy_url(legacy.base_url, check.path, assets.legacy_url_mode),
+                                   "legacy", probes={"dom": old_probe}, viewports=VIEWPORTS),
+                        visit_page(browser, new.base_url + check.path, "new", probes={"dom": nu_probe},
+                                   viewports=VIEWPORTS, boxes=nu_boxes))
                     res = compare(check, old.probe, nu.probe, old.errors, nu.errors, owners, old_labels)
                     res.findings += compare_structure(check, old.extra.get("dom"), nu.extra.get("dom"),
                                                       old_labels, nu_labels)

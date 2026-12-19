@@ -482,7 +482,8 @@ def compare_structure(route: RouteCheck, legacy_dom: dict, new_dom: dict, legacy
     return findings
 
 
-async def run_parity(target: Path, manifest: MigrationManifest) -> tuple[list[RouteParity] | None, str]:
+async def run_parity(target: Path, manifest: MigrationManifest,
+                     backend: str | None = None) -> tuple[list[RouteParity] | None, str]:
     from .legacy_dom import boxes_js, legacy_labels, legacy_probe_js, new_labels, new_probe_js
 
     if sys.platform == "win32":
@@ -506,7 +507,7 @@ async def run_parity(target: Path, manifest: MigrationManifest) -> tuple[list[Ro
     (shots / "crops").mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(PARALLEL)
 
-    with StaticServer(legacy_roots) as legacy, StaticServer(new_root) as new:
+    with StaticServer(legacy_roots, backend) as legacy, StaticServer(new_root, backend) as new:
         async with Chrome(chrome) as browser:
             async def one(check: RouteCheck) -> RouteParity:
                 async with sem:

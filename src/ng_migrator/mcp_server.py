@@ -272,18 +272,26 @@ BUILD_POLL_S = 45
 
 @server.tool()
 @_needs_run
-async def run_build(target_dir: str) -> str:
+async def run_build(target_dir: str, api_backend: str = "") -> str:
     """Compile the workspace for the current tier (`ng build`, or `tsc --noEmit` for intermediate
     tiers if configured); after the last tier also load every route (runtime check) and compare it with
     the legacy app (parity check). On failure, errors are mapped to their units and repair tasks are
     queued; units that exhausted their repair attempts are replaced with compiling TODO stubs and logged
     in MANUAL_REVIEW.md. The work runs in the background: this answers within ~45 seconds, either with
     the result or with `state: running` and the current `step`. While it is running, call run_build
-    again (it resumes waiting, it does not start another build) until the result comes back."""
+    again (it resumes waiting, it does not start another build) until the result comes back.
+    api_backend: base URL of the running legacy backend (e.g. https://localhost:44300/cbis), only when the
+    user gives one: the runtime and parity checks forward API calls there (kept for later builds). Without
+    one, routes that fail only because their API calls can't be served are reported as not verified,
+    not as defects; never weaken guards or authorization to make them pass."""
     key = _key(target_dir)
     job = _builds.get(key)
     if job is None:
-        job = _builds[key] = BuildJob(_orch(target_dir))
+        orch = _orch(target_dir)
+        if api_backend.strip():
+            orch.state.api_backend = api_backend.strip().rstrip("/")
+            orch.save()
+        job = _builds[key] = BuildJob(orch)
     done, _ = await asyncio.wait({job.task}, timeout=BUILD_POLL_S)
     if not done:
         return json.dumps({**job.report(), "next": "call run_build again to keep waiting"}, indent=2)

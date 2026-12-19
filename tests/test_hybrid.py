@@ -142,3 +142,67 @@ def test_runtime_check_accepts_dialogs_instead_of_hanging(tmp_path):
     assert time.monotonic() - start < 30
     assert result.dialogs == ["alert: Application Updated", "confirm: Continue?"]
     assert result.rendered and not result.errors
+
+
+@chrome_only
+def test_api_calls_without_a_backend_make_routes_unverified_and_a_backend_is_proxied(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    root = tmp_path / "out"
+    root.mkdir()
+    # a guard-like page: renders only when the authorization API says yes
+    (root / "index.html").write_text("""<!doctype html><html><body><script>
+      fetch('../api/Authorization/IsAuthorized', {headers: {Accept: 'application/json'}})
+        .then(r => r.ok ? r.json() : Promise.reject(r.status))
+        .then(j => { if (j.ok) document.body.innerHTML = '<app-home><h1>Home</h1></app-home>'; })
+        .catch(e => alert('not authorized ' + e));
+    </script></body></html>""")
+    check = RouteCheck(path="/Home/Tasks", unit_id="component:home", selector="app-home")
+
+    class Backend(BaseHTTPRequestHandler):
+        seen: list[str] = []
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            Backend.seen.append(self.path)
+            body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    async def go(backend):
+        with smoke.StaticServer(root, backend) as server:
+            async with smoke.Chrome(smoke.find_chrome()) as chrome:
+                return await smoke._check(chrome, server.base_url, check, asyncio.Semaphore(1))
+
+    alone = asyncio.run(go(None))
+    assert not alone.rendered and alone.unverified
+    assert alone.no_backend and alone.no_backend[0].endswith("/api/Authorization/IsAuthorized")
+    assert alone.dialogs == ["alert: not authorized 503"]
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        proxied = asyncio.run(go(f"http://127.0.0.1:{httpd.server_address[1]}/cbis"))
+    finally:
+        httpd.shutdown()
+    assert proxied.ok and not proxied.no_backend
+    assert Backend.seen == ["/cbis/api/Authorization/IsAuthorized"]
+
+
+def test_unverified_routes_produce_no_repairs(tmp_path):
+    m = analyze(_hybrid(tmp_path / "src"))
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    orch = Orchestrator.initialize(m, target, RULES)
+    check = RouteCheck(path="/home", unit_id="component:home", selector="app-home")
+    res = smoke.RouteResult(check, rendered=False, no_backend=["http://x/api/a"], errors=["ERROR boom"])
+    assert res.unverified and orch._runtime_diagnostics([res]) == []
+    broken = smoke.RouteResult(check, rendered=False)
+    assert not broken.unverified and orch._runtime_diagnostics([broken])

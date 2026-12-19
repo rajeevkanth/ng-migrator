@@ -111,6 +111,8 @@ A run finishes only when the app builds **and** runs: after the final `ng build`
 ng-migrator check --target ./modern-app
 ```
 
+The check server has no backend of its own. Routes whose API calls it can't answer (an authorization guard, for example) are reported as **not verified** rather than as defects, and the run still finishes. To verify them, run the legacy backend and give its base URL: tell the agent to call `run_build` with `api_backend` set to it, set `NG_MIGRATOR_API_BACKEND` for the MCP server, or pass `--api-backend URL` to `check` and `parity`. Extra headers, such as an auth cookie, go in `NG_MIGRATOR_API_HEADERS` as JSON.
+
 It must also **look and behave like the legacy app**:
 
 - **Global look and feel.** Setup brings over what the legacy build assembled globally:

@@ -205,7 +205,7 @@ async def test_build_runs_parity_once_per_unit_and_writes_report(tmp_path, monke
 
     calls = []
 
-    async def fake_parity(workspace, manifest):
+    async def fake_parity(workspace, manifest, backend=None):
         calls.append(1)
         r = RouteParity(route=RouteCheck("/home", "page:homePage", "app-home-page"))
         r.findings = [Finding("missing text", '"Feed" is shown by the legacy page but not by the new one', "page:homePage"),

@@ -89,6 +89,12 @@ class RouteResult:
     stub: bool = False
     note: str = ""
     dialogs: list[str] = field(default_factory=list)  # alert/confirm/prompt texts (accepted automatically)
+    no_backend: list[str] = field(default_factory=list)  # API calls answered "no backend"
+
+    @property
+    def unverified(self) -> bool:
+        """The page called an API the check could not serve and then failed: it can't be judged without a backend."""
+        return bool(self.no_backend) and not self.ok
 
     @property
     def ok(self) -> bool:
@@ -140,11 +146,89 @@ def route_checks(manifest: MigrationManifest) -> list[RouteCheck]:
     return [checks[p] for p in sorted(checks)] or [RouteCheck("/", None, None)]
 
 
+NO_BACKEND = "no-backend"  # X-Ng-Migrator header on API answers when no backend is configured
+BACKEND_ENV = "NG_MIGRATOR_API_BACKEND"  # e.g. https://localhost:44300/cbis (API calls are forwarded there)
+BACKEND_HEADERS_ENV = "NG_MIGRATOR_API_HEADERS"  # JSON object of extra headers for the backend (Cookie, Authorization)
+_HOP_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding", "accept-encoding", "content-length",
+                "proxy-connection", "upgrade", "te", "trailer"}
+
+
+def resolve_backend(configured: str | None = None) -> str | None:
+    return (configured or os.environ.get(BACKEND_ENV) or "").strip().rstrip("/") or None
+
+
 class _SpaHandler(SimpleHTTPRequestHandler):
     def log_message(self, *args) -> None:  # quiet
         pass
 
     roots: list[str] = []
+    backend: str | None = None
+
+    def _is_api(self) -> bool:
+        """A data request, not a page or an asset: an /api/ path, or a file-less path fetched by script."""
+        path = self.path.split("?")[0]
+        if "/api/" in path.lower() + "/" or self.command not in ("GET", "HEAD"):
+            return True
+        if "." in Path(path).name:
+            return False
+        accept = self.headers.get("Accept", "")
+        return bool(accept) and "text/html" not in accept and not Path(self.translate_path(self.path)).exists()
+
+    def _api(self) -> None:
+        if not self.backend:
+            body = json.dumps({"ngMigrator": NO_BACKEND, "message": "the ng-migrator check server has no backend; "
+                               f"set {BACKEND_ENV} to forward API calls"}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Ng-Migrator", NO_BACKEND)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
+        import ssl
+        import urllib.error
+        import urllib.request
+        length = int(self.headers.get("Content-Length") or 0)
+        data = self.rfile.read(length) if length else None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_HEADERS}
+        try:
+            headers.update(json.loads(os.environ.get(BACKEND_HEADERS_ENV) or "{}"))
+        except ValueError:
+            pass
+        req = urllib.request.Request(self.backend + self.path, data=data, headers=headers, method=self.command)
+        ctx = ssl._create_unverified_context()  # local dev backends use self-signed certificates
+        try:
+            resp = urllib.request.urlopen(req, timeout=30, context=ctx)
+        except urllib.error.HTTPError as err:
+            resp = err
+        except Exception as exc:
+            self.send_error(502, f"backend unreachable: {exc}")
+            return
+        body = resp.read()
+        self.send_response(resp.status if hasattr(resp, "status") else resp.code)
+        for k, v in resp.headers.items():
+            if k.lower() not in _HOP_HEADERS:
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self._is_api():
+            return self._api()
+        return super().do_GET()
+
+    def do_HEAD(self):
+        if self._is_api():
+            return self._api()
+        return super().do_HEAD()
+
+    def do_POST(self):
+        return self._api()
+
+    do_PUT = do_DELETE = do_PATCH = do_POST
 
     def translate_path(self, path: str) -> str:
         """The first root that has the file wins (the legacy app is served from several folders)."""
@@ -172,9 +256,9 @@ class _Server(ThreadingHTTPServer):
 class StaticServer:
     """Serves the build output on 127.0.0.1 with an index.html fallback, in a background thread."""
 
-    def __init__(self, root: Path | list[Path]):
+    def __init__(self, root: Path | list[Path], backend: str | None = None):
         roots = [str(r) for r in (root if isinstance(root, list) else [root])]
-        handler = type("_Handler", (_SpaHandler,), {"roots": roots})
+        handler = type("_Handler", (_SpaHandler,), {"roots": roots, "backend": resolve_backend(backend)})
         handler = functools.partial(handler, directory=roots[0])
         self.httpd = _Server(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -328,8 +412,13 @@ async def _check(chrome: Chrome, base_url: str, route: RouteCheck, sem: asyncio.
                 text = _remote_text(d.get("exception", {})) or d.get("text", "uncaught exception")
                 if text not in result.errors:
                     result.errors.append(text)
-            elif method == "Network.responseReceived" and params.get("response", {}).get("status") == 404:
-                result.missing_resources.append(params["response"].get("url", ""))
+            elif method == "Network.responseReceived":
+                resp = params.get("response", {})
+                headers = {k.lower(): v for k, v in (resp.get("headers") or {}).items()}
+                if headers.get("x-ng-migrator") == NO_BACKEND:
+                    result.no_backend.append(resp.get("url", ""))
+                elif resp.get("status") == 404:
+                    result.missing_resources.append(resp.get("url", ""))
 
         chrome.listeners[session] = [on_event]
         try:
@@ -367,7 +456,8 @@ async def _check(chrome: Chrome, base_url: str, route: RouteCheck, sem: asyncio.
         return result
 
 
-async def run_smoke(workspace: Path, manifest: MigrationManifest) -> tuple[list[RouteResult] | None, str]:
+async def run_smoke(workspace: Path, manifest: MigrationManifest,
+                    backend: str | None = None) -> tuple[list[RouteResult] | None, str]:
     """Check every route. Returns (results, note); results is None when the check could not run."""
     if sys.platform == "win32":
         return None, "runtime check skipped: not supported on Windows yet (needs --remote-debugging-pipe fds)"
@@ -379,10 +469,15 @@ async def run_smoke(workspace: Path, manifest: MigrationManifest) -> tuple[list[
         return None, "runtime check skipped: no build output with index.html (check outputPath in angular.json)"
     checks = route_checks(manifest)
     sem = asyncio.Semaphore(PARALLEL)
-    with StaticServer(root) as server:
+    with StaticServer(root, backend) as server:
         async with Chrome(chrome) as browser:
             results = await asyncio.gather(*(_check(browser, server.base_url, c, sem) for c in checks))
     note = f"runtime check: {sum(r.ok for r in results)}/{len(results)} route(s) clean"
+    unverified = [r.route.path for r in results if r.unverified]
+    if unverified:
+        note += (f"; {len(unverified)} route(s) NOT VERIFIED, they need the backend API (no backend configured: "
+                 f"set {BACKEND_ENV}, or run_build's api_backend): {', '.join(unverified[:8])}"
+                 f"{' ...' if len(unverified) > 8 else ''}")
     dialogs = sorted({f"{r.route.path}: {d}" for r in results for d in r.dialogs})
     if dialogs:
         note += f"; dialogs accepted automatically: {'; '.join(dialogs[:5])}{' ...' if len(dialogs) > 5 else ''}"

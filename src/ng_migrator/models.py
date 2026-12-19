@@ -246,6 +246,8 @@ class RunState(BaseModel):
     runtime_check: bool = True  # after the final build, load every route in headless Chrome
     parity_check: bool = True  # then compare every route with the legacy app (PARITY.md)
     parity_done: bool = False
+    api_backend: str | None = None  # base URL the check servers forward API calls to (else NG_MIGRATOR_API_BACKEND)
+    unverified_routes: list[str] = Field(default_factory=list)  # failed only for lack of a backend (last check)
     finished: bool = False
 
 

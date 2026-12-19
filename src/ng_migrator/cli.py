@@ -241,7 +241,8 @@ def build(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-
 
 
 @app.command("parity")
-def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t")) -> None:
+def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t"),
+               api_backend: str = typer.Option("", "--api-backend", help="Forward API calls to this backend base URL (default: NG_MIGRATOR_API_BACKEND)")) -> None:
     """Compare every route of the built app with the legacy app (headless Chrome) and write PARITY.md.
     Read-only for the run state: run `ng build` first."""
     from .analyzer import load_manifest
@@ -251,7 +252,7 @@ def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target
     target = target.resolve()
     manifest = load_manifest(target / ".ng-migrator" / "manifest.json")
     with console.status("Loading every route in both apps..."):
-        results, note = asyncio.run(run_parity(target, manifest))
+        results, note = asyncio.run(run_parity(target, manifest, api_backend or None))
     path = write_report(target, results, note, LegacyAssets.load(target))
     console.print(note)
     if results:
@@ -264,7 +265,8 @@ def parity_cmd(target: Path = typer.Option(Path("modern-angular-app"), "--target
 
 
 @app.command("check")
-def runtime_check(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t")) -> None:
+def runtime_check(target: Path = typer.Option(Path("modern-angular-app"), "--target", "-t"),
+                  api_backend: str = typer.Option("", "--api-backend", help="Forward API calls to this backend base URL (default: NG_MIGRATOR_API_BACKEND)")) -> None:
     """Load every legacy route in the built app (headless Chrome) and list console errors and empty pages.
     Read-only: run `ng build` first; this does not change the run state."""
     from .analyzer import load_manifest
@@ -273,7 +275,7 @@ def runtime_check(target: Path = typer.Option(Path("modern-angular-app"), "--tar
     target = target.resolve()
     manifest = load_manifest(target / ".ng-migrator" / "manifest.json")
     with console.status("Loading every route in headless Chrome..."):
-        results, note = asyncio.run(run_smoke(target, manifest))
+        results, note = asyncio.run(run_smoke(target, manifest, api_backend or None))
     console.print(note)
     if results is None:
         raise typer.Exit(1)
@@ -287,12 +289,14 @@ def runtime_check(target: Path = typer.Option(Path("modern-angular-app"), "--tar
             detail.append(f"<{r.route.selector}> not rendered")
         elif r.empty:
             detail.append(f"<{r.route.selector}> is empty")
-        table.add_row(r.route.path, "[red]fail[/]", "\n".join(detail))
+        if r.unverified:
+            detail.insert(0, f"needs the backend: {len(r.no_backend)} API call(s) unanswered")
+        table.add_row(r.route.path, "[yellow]not verified[/]" if r.unverified else "[red]fail[/]", "\n".join(detail))
     console.print(table)
     missing = sorted({u for r in results for u in r.missing_resources})
     if missing:
         console.print(f"[yellow]{len(missing)} missing resource(s) (404):[/] " + ", ".join(escape(m) for m in missing[:10]))
-    raise typer.Exit(0 if all(r.ok for r in results) else 1)
+    raise typer.Exit(0 if all(r.ok or r.unverified for r in results) else 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -400,6 +404,10 @@ Call `next_task(target_dir)` and act on `kind`:
   route with the legacy app side by side (`parity_check`) and writes `PARITY.md`; units that look or
   behave differently come back once as `repair` tasks titled "Match the legacy app". A passing build is
   not the finish line: keep calling `next_task` until it returns `done`.
+  The check server has no backend unless one is configured: routes whose API calls it can't answer are
+  reported as "not verified", not as defects, and the run still finishes. Never weaken guards,
+  authorization or error handling to make a route pass. If the user gives the URL of a running legacy
+  backend, call `run_build(target_dir, api_backend=<url>)` and the checks forward API calls there.
 - `wait`: other workers hold leases. If you started subagents, wait for them. If none of your
   subagents is working on the listed in-flight units (they were leased in an earlier chat, or before
   your context was summarized), call `reclaim_tasks(target_dir)`, then `next_task` again.

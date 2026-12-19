@@ -495,6 +495,11 @@ class Orchestrator:
         msg = f"Migration complete. Workspace: {self.target}."
         if stubbed:
             msg += f" {len(stubbed)} unit(s) need manual review (see MANUAL_REVIEW.md): {', '.join(sorted(stubbed))}"
+        if self.state.unverified_routes:
+            msg += (f" WARNING: {len(self.state.unverified_routes)} route(s) were not verified at runtime because "
+                    "they need the backend API, which the check server did not have (tell the user; to verify "
+                    "them, call run_build with api_backend set to the running legacy backend's base URL): "
+                    + ", ".join(self.state.unverified_routes))
         if self.manifest.coverage_gaps:
             msg += (" WARNING, the migration may be incomplete: the analysis did not turn all legacy code into units "
                     "(tell the user; also in MANUAL_REVIEW.md): " + " | ".join(self.manifest.coverage_gaps))
@@ -883,6 +888,8 @@ class Orchestrator:
 
         for res in results:
             route = res.route
+            if res.unverified:  # it called an API the check server can't serve: not a defect of the code
+                continue
             for err in res.errors:
                 msg = first_line(err)
                 where = f" on route {route.path}" if msg not in everywhere else " on every route"
@@ -1072,10 +1079,11 @@ class Orchestrator:
 
             if result.ok and tier.index == last_tier and self.state.runtime_check:
                 self.progress = f"tier {tier.index}: runtime check (every route in headless Chrome)"
-                runtime, note = await run_smoke(self.target, self.manifest)
+                runtime, note = await run_smoke(self.target, self.manifest, self.state.api_backend)
                 summary["runtime_check"] = note
                 self.state.build_history.append(f"tier {tier.index}: {note}")
                 if runtime is not None:
+                    self.state.unverified_routes = sorted(r.route.path for r in runtime if r.unverified)
                     diags = self._runtime_diagnostics(runtime)
                     if diags:
                         result = result.model_copy(update={"ok": False, "diagnostics": diags})
@@ -1146,7 +1154,7 @@ class Orchestrator:
 
     async def _parity(self, summary: dict) -> dict[str, list[str]]:
         """Compare every route with the legacy app, write PARITY.md and queue one repair round per unit."""
-        results, note = await run_parity(self.target, self.manifest)
+        results, note = await run_parity(self.target, self.manifest, self.state.api_backend)
         summary["parity_check"] = note
         self.state.build_history.append(f"tier {self.state.current_tier}: {note}")
         queued: dict[str, list[str]] = {}

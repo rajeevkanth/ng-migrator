@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from .analyzer import EVENT_BUS_ID, kebab, load_manifest, render_unit_source, write_manifest
-from .legacy_assets import THEME_DIR, LegacyAssets, scripts_guidance
+from .legacy_assets import THEME_DIR, LegacyAssets, scripts_guidance, strip_linked_stylesheets
 from .legacy_dom import snapshot as legacy_snapshot
 from .parity import parity_by_unit, run_parity, summarize as parity_summary, write_report as write_parity_report
 from .smoke import RouteResult, SourceMaps, _full_paths, dist_dir, run_smoke
@@ -196,6 +196,14 @@ def _reopen_changed_units(state: RunState, previous: MigrationManifest | None, m
         state.current_wave = 0
         state.finished = False
     return reopened
+
+
+def _style_urls(ts_code: str) -> list[str]:
+    """The paths in ``styleUrl: '...'`` and ``styleUrls: ['...', ...]``."""
+    out = [m.group(2) for m in re.finditer(r"""\bstyleUrl\s*:\s*(['"`])([^'"`]+)\1""", ts_code)]
+    for m in re.finditer(r"\bstyleUrls\s*:\s*\[([^\]]*)\]", ts_code):
+        out += [x.group(2) for x in re.finditer(r"""(['"`])([^'"`]+)\1""", m.group(1))]
+    return out
 
 
 def _strip_fences(code: str) -> str:
@@ -958,6 +966,40 @@ class Orchestrator:
             raise ValueError(f"{path} is the planned file of another unit")
         return path
 
+    def _linked_stylesheets(self, unit: MigrationUnit, html_code: str, ts_code: str,
+                            upcoming: set[str]) -> tuple[str, str, list[str]]:
+        """Legacy templates often start with ``<link rel="stylesheet" href="../Css/x.css">``. In a component
+        template Angular compiles that tag as a component stylesheet, resolved against the component's folder,
+        so the copied tag fails the build (TS-992008). The engine made those stylesheets global; drop the tags.
+        A link to any other missing file is rejected."""
+        assets = LegacyAssets.load(self.target)
+        globals_ = assets.linked_css if assets else []
+        ts_dir = PurePosixPath(unit.target_ts_path).parent
+        notes: list[str] = []
+
+        def clean(code: str, label: str) -> str:
+            def exists(href: str) -> bool:
+                path = re.match(r"^([^?#]*)", href).group(1)
+                rel = posixpath.normpath((ts_dir / path).as_posix())
+                return rel in upcoming or (self.target / rel).is_file()
+            out, dropped, broken = strip_linked_stylesheets(code, globals_, exists)
+            if broken:
+                raise ValueError(
+                    f"{label}: `<link rel=\"stylesheet\">` to {', '.join(f'`{b}`' for b in broken[:5])}, which "
+                    "is no file next to the component. Angular compiles a stylesheet link in a template as a "
+                    "component style and fails the build (TS-992008). Drop the tag (legacy global stylesheets are "
+                    "loaded by angular.json) or move its styles into scss_code."
+                )
+            if dropped:
+                notes.append(f"{label}: removed <link rel=\"stylesheet\"> to {', '.join(sorted(set(dropped)))}; "
+                             "that stylesheet is loaded globally (angular.json styles)")
+            return out
+
+        html_code = clean(_strip_fences(html_code), "html_code") if html_code.strip() else html_code
+        ts_code = re.sub(r"(template\s*:\s*`)([^`]*)(`)",
+                         lambda m: m.group(1) + clean(m.group(2), "inline template") + m.group(3), ts_code)
+        return html_code, ts_code, notes
+
     async def submit(self, unit_id: str, lease_token: str, artifact: MigratedArtifact) -> dict:
         async with self.lock:
             unit = self.manifest.units.get(unit_id)
@@ -995,6 +1037,11 @@ class Orchestrator:
                         "them into one attribute; a legacy attribute such as `ba-panel-class` becomes an input of the "
                         "directive, not a second `class`."
                     )
+            upcoming = {posixpath.normpath(f.path.strip().lstrip("./")) for f in artifact.additional_files}
+            if artifact.scss_code.strip():
+                upcoming.add(_sibling(unit.target_ts_path, ".scss"))
+            html_code, ts_code, link_notes = self._linked_stylesheets(unit, artifact.html_code or "", ts_code, upcoming)
+            artifact = artifact.model_copy(update={"html_code": html_code})
             if unit.kind == UnitKind.ROUTING:
                 bad = incomplete_routes(ts_code)
                 if bad:
@@ -1007,7 +1054,7 @@ class Orchestrator:
             owners = self._owners()
             extras = [(self._validate_extra(unit, f, owners), _strip_fences(f.content)) for f in artifact.additional_files]
 
-            notes: list[str] = []
+            notes: list[str] = list(link_notes)
             if artifact.ts_file_path and artifact.ts_file_path.strip("./") != unit.target_ts_path:
                 notes.append(f"ts_file_path ignored; written to the planned path {unit.target_ts_path}")
             if unit.class_name and not re.search(rf"export\s+(?:abstract\s+)?(?:class|const|function|interface|type|enum)\s+{re.escape(unit.class_name)}\b", ts_code):
@@ -1038,6 +1085,17 @@ class Orchestrator:
                 files[spec_path] = _strip_fences(artifact.spec_code)
             for path, content in extras:
                 files[path] = content
+            ts_dir = PurePosixPath(unit.target_ts_path).parent
+            for ref in _style_urls(ts_code):
+                if re.match(r"^([a-z][a-z0-9+.-]*:|//|/)", ref, re.I):
+                    continue
+                rel = posixpath.normpath((ts_dir / ref).as_posix())
+                if rel not in files and not (self.target / rel).is_file():
+                    raise ValueError(
+                        f"ts_code: styleUrl `{ref}` names no file ({rel}); Angular fails the build (TS-992008). "
+                        f"Put the component's styles in scss_code (./{scss_name}) or drop the reference; legacy "
+                        "global stylesheets are already loaded by angular.json."
+                    )
 
             # Files from a previous attempt that this submission no longer produces are removed.
             for old in r.written_files:

@@ -13,6 +13,10 @@ chart and map libraries). This module brings those over unchanged so the migrate
 - vendor image folders that the legacy build copied (gulp ``copyVendorImages``-style tasks) are copied.
 - external stylesheets and scripts in the legacy index.html <head>/<body> (fonts, map APIs) are added to
   the new index.html.
+- stylesheets the legacy templates or code link themselves (``<link rel="stylesheet" href="../Css/x.css">``
+  in a template, or in markup a directive builds) are copied to ``src/legacy-theme/linked/`` and made
+  global. Angular resolves such a tag in a component template at compile time, against the component's
+  folder, so a copied legacy tag breaks the build (TS-992008); submissions strip it (``strip_linked_stylesheets``).
 
 It also builds a servable copy of the legacy app (``.ng-migrator/legacy-serve``) for the parity check.
 Everything that cannot be brought over is returned as a note and ends up in PARITY.md.
@@ -26,7 +30,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from .models import MigrationManifest, UnitKind
@@ -36,6 +40,7 @@ VENDOR_DIR = "legacy-vendor"
 THEME_DIR = "src/legacy-theme"
 THEME_CSS = f"{THEME_DIR}/theme.css"
 HOSTS_CSS = f"{THEME_DIR}/hosts.css"
+LINKED_DIR = f"{THEME_DIR}/linked"
 SERVE_DIR = ".ng-migrator/legacy-serve"
 ASSETS_JSON = ".ng-migrator/legacy-assets.json"
 LEGACY_THEME_URL = "/ngm-legacy-theme.css"
@@ -76,6 +81,7 @@ class LegacyAssets:
     theme_css: str | None = None
     theme_entry: str | None = None  # legacy path of the Sass entry, relative to the source root
     external: list[str] = field(default_factory=list)  # <link>/<script> tags for external URLs
+    linked_css: list[str] = field(default_factory=list)  # src/legacy-theme/linked/... stylesheets templates linked
     vendor_images: list[str] = field(default_factory=list)  # public/ paths copied from bower packages
     legacy_index: str | None = None  # .ng-migrator/legacy-serve/index.html when the legacy app can be served
     legacy_url_mode: str = "hash"  # hash | hashbang | path
@@ -568,6 +574,187 @@ def update_angular_json(target: Path, styles: list[str], scripts: list[str]) -> 
 
 
 # --------------------------------------------------------------------------- #
+# Stylesheets linked from templates and code
+# --------------------------------------------------------------------------- #
+
+_LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.I)
+_HREF_RE = re.compile(r"""\bhref\s*=\s*(['"])([^'"]*)\1""", re.I)
+_REL_STYLESHEET_RE = re.compile(r"""\brel\s*=\s*['"]?\s*stylesheet\b""", re.I)
+
+
+def stylesheet_links(text: str) -> list[tuple[str, str]]:
+    """(tag, href) of each ``<link rel="stylesheet">`` in markup, or in HTML a script builds in a string."""
+    out = []
+    for tag in _LINK_TAG_RE.findall(text):
+        m = _HREF_RE.search(tag)
+        if m and _REL_STYLESHEET_RE.search(tag):
+            out.append((tag, m.group(2).strip()))
+    return out
+
+
+def is_local_href(href: str) -> bool:
+    return bool(href) and not re.match(r"^([a-z][a-z0-9+.-]*:|//|#)", href, re.I) and "{{" not in href and "${" not in href
+
+
+def resolve_ci(base: Path, rel: str) -> Path | None:
+    """Resolve a relative path, matching each segment case-insensitively when the exact name is missing
+    (legacy IIS apps write ``../Css/x.css`` and ``../css/x.css`` for the same file)."""
+    cur = base
+    for part in PurePosixPath(rel).parts:
+        if part in ("", ".", "/"):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if not nxt.exists():
+            if not cur.is_dir():
+                return None
+            nxt = next((c for c in sorted(cur.iterdir()) if c.name.lower() == part.lower()), None)
+            if nxt is None:
+                return None
+        cur = nxt
+    return cur if cur.is_file() else None
+
+
+def _resolve_href(href: str, file_dir: Path, root: Path, source_root: Path) -> Path | None:
+    """A legacy <link> href is relative to the page URL, which the template's folder only sometimes matches:
+    try the template's folder, then the web root and the source root with the leading ./ and ../ dropped."""
+    path = re.match(r"^([^?#]*)", href).group(1)
+    bare = re.sub(r"^(\./|\.\./)+", "", path.lstrip("/"))
+    bases = [] if path.startswith("/") else [(file_dir, path)]
+    for base, rel in bases + [(root, bare), (source_root, bare)]:
+        hit = resolve_ci(base, rel)
+        if hit is not None and hit.resolve().is_relative_to(root.resolve()):
+            return hit
+    return None
+
+
+def _precedence_order(seqs: list[list[str]]) -> list[str]:
+    """Merge per-file orders (bootstrap before its customisations) into one, by first appearance otherwise."""
+    first: dict[str, int] = {}
+    after: dict[str, set[str]] = {}
+    for seq in seqs:
+        for i, k in enumerate(seq):
+            first.setdefault(k, len(first))
+            after.setdefault(k, set()).update(j for j in seq[i + 1:] if j != k)
+    indeg = {k: 0 for k in first}
+    for js in after.values():
+        for j in js:
+            indeg[j] += 1
+    ready = sorted((k for k in first if indeg[k] == 0), key=first.get)
+    out: list[str] = []
+    while ready:
+        k = ready.pop(0)
+        out.append(k)
+        for j in after.get(k, ()):
+            indeg[j] -= 1
+            if indeg[j] == 0:
+                ready.append(j)
+        ready.sort(key=first.get)
+    return out + sorted((k for k in first if k not in out), key=first.get)  # contradictory orders
+
+
+def linked_stylesheets(manifest: MigrationManifest, source_root: Path, root: Path) -> tuple[list[Path], list[str]]:
+    """The local stylesheets legacy templates and scripts link with <link rel="stylesheet">, in cascade order,
+    and the hrefs that resolve to no file."""
+    rels = set(manifest.html_files) | set(manifest.js_files)
+    for u in manifest.units.values():
+        rels.update(u.template_files)
+    seqs: list[list[str]] = []
+    found: dict[str, Path] = {}
+    missing: set[str] = set()
+    for rel in sorted(rels):
+        f = source_root / rel
+        if not f.is_file():
+            continue
+        seq = []
+        for _tag, href in stylesheet_links(f.read_text(encoding="utf-8", errors="replace")):
+            if not is_local_href(href):
+                continue
+            hit = _resolve_href(href, f.parent, root, source_root)
+            if hit is None:
+                missing.add(href)
+                continue
+            key = hit.resolve().relative_to(root.resolve()).as_posix().lower()
+            found.setdefault(key, hit)
+            seq.append(key)
+        if seq:
+            seqs.append(list(dict.fromkeys(seq)))
+    return [found[k] for k in _precedence_order(seqs)], sorted(missing)
+
+
+def copy_linked_stylesheets(target: Path, files: list[Path], root: Path) -> tuple[list[str], list[str]]:
+    """Copy each stylesheet to src/legacy-theme/linked/<path under the web root>. Its url()s become absolute,
+    and the files they name are copied to public/ at the same path. Returns (workspace paths, notes)."""
+    out_dir = target / LINKED_DIR
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    root_r = root.resolve()
+    public = target / "public"
+    paths: list[str] = []
+    missing: set[str] = set()
+    for f in files:
+        rel = f.resolve().relative_to(root_r).as_posix()
+
+        def fix(m: re.Match, f=f) -> str:
+            quote, url = m.group(1), m.group(2).strip()
+            if not url or re.match(r"^(data:|[a-z][a-z0-9+.-]*:|//|/|#)", url, re.I):
+                return m.group(0)
+            path, suffix = re.match(r"^([^?#]*)(.*)$", url).groups()
+            hit = resolve_ci(f.parent, path)
+            if hit is not None and hit.resolve().is_relative_to(root_r):
+                asset = hit.resolve().relative_to(root_r).as_posix()
+                dest = public / asset
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(hit, dest)
+                return f"url({quote}/{asset}{suffix}{quote})"
+            missing.add(url)
+            bare = re.sub(r"^(\./|\.\./)+", "", path)
+            return f"url({quote}/{bare}{suffix}{quote})"
+
+        css = re.sub(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""", fix, f.read_text(encoding="utf-8", errors="replace"))
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(css, encoding="utf-8")
+        paths.append(f"{LINKED_DIR}/{rel}")
+    notes = []
+    if missing:
+        notes.append("url()s in linked legacy stylesheets that point to no file (kept as absolute paths): "
+                     + ", ".join(sorted(missing)[:10]))
+    return paths, notes
+
+
+def strip_linked_stylesheets(html: str, globals_: list[str], exists: Callable[[str], bool]) -> tuple[str, list[str], list[str]]:
+    """Component templates: drop <link rel="stylesheet"> tags whose file is now a global stylesheet (matched by
+    file name, case-insensitively). Returns (html, dropped hrefs, hrefs of local links whose file is missing);
+    ``exists(href)`` says whether a link's file exists next to the component."""
+    names = {PurePosixPath(g).name.lower() for g in globals_}
+    dropped: list[str] = []
+    broken: list[str] = []
+
+    def fix(m: re.Match) -> str:
+        tag = m.group(0)
+        links = stylesheet_links(tag)
+        if not links or not is_local_href(links[0][1]):
+            return tag
+        href = links[0][1]
+        name = PurePosixPath(re.match(r"^([^?#]*)", href).group(1)).name.lower()
+        if name in names:
+            dropped.append(href)
+            return ""
+        if not exists(href):
+            broken.append(href)
+        return tag
+
+    out = _LINK_TAG_RE.sub(fix, html)
+    if dropped:
+        out = re.sub(r"\A[ \t]*\r?\n", "", out)  # the tag usually sat alone on the first line
+    return out, dropped, broken
+
+
+# --------------------------------------------------------------------------- #
 # A servable copy of the legacy app (for the parity check)
 # --------------------------------------------------------------------------- #
 
@@ -719,21 +906,30 @@ def migrate_global_assets(target: Path, manifest: MigrationManifest, *, log=prin
         assets.external = external_tags(shell.read_text(encoding="utf-8", errors="replace"))
         add_head_tags(target / "src" / "index.html", assets.external)
 
-    styles = assets.vendor_css + ([assets.theme_css] if assets.theme_css else []) + ([HOSTS_CSS] if hosts else [])
+    linked, missing = linked_stylesheets(manifest, source_root, root)
+    assets.linked_css, notes = copy_linked_stylesheets(target, linked, root)
+    assets.notes += notes
+    if missing:
+        assets.notes.append("stylesheets linked from legacy templates or code that resolve to no file: "
+                            + ", ".join(missing[:10]))
+
+    styles = (assets.vendor_css + assets.linked_css + ([assets.theme_css] if assets.theme_css else [])
+              + ([HOSTS_CSS] if hosts else []))
     if (target / "angular.json").exists():
         update_angular_json(target, styles, assets.vendor_js)
     assets.legacy_url_mode = url_mode(manifest, source_root, components)
     assets.legacy_index = build_legacy_serve(target, source_root, manifest, assets, components)
     assets.save(target)
     log(f"Global assets: {len(assets.vendor_css)} vendor stylesheet(s), {len(assets.vendor_js)} vendor script(s), "
-        f"theme {'compiled' if assets.theme_css else 'not found'}, {len(assets.notes)} note(s)")
+        f"{len(assets.linked_css)} linked stylesheet(s), theme {'compiled' if assets.theme_css else 'not found'}, "
+        f"{len(assets.notes)} note(s)")
     return assets
 
 
 def scripts_guidance(target: Path) -> str | None:
     """For prompts: which legacy libraries are loaded as globals in the new app."""
     a = LegacyAssets.load(target)
-    if a is None or not (a.vendor_packages or a.theme_css):
+    if a is None or not (a.vendor_packages or a.theme_css or a.linked_css):
         return None
     parts = []
     if a.vendor_packages:
@@ -745,4 +941,9 @@ def scripts_guidance(target: Path) -> str | None:
         parts.append("The legacy theme stylesheet is global. Keep the legacy markup structure and class names exactly "
                      "(including wrapper elements) so it styles the new component the same way; add component "
                      "styles only where the legacy app had them.")
+    if a.linked_css:
+        parts.append("The stylesheets legacy templates linked themselves are global now: "
+                     + ", ".join(f"`{PurePosixPath(p).name}`" for p in a.linked_css)
+                     + ". Leave their `<link rel=\"stylesheet\">` tags out of html_code (Angular would try to "
+                       "compile them as component styles), and keep the legacy class names they style.")
     return " ".join(parts)

@@ -358,3 +358,65 @@ def test_hidden_text_is_blamed_on_its_legacy_unit_and_contrast_is_checked():
     style = [f for f in res.findings if f.kind == "style"]
     assert style and style[0].unit_id == "directive:trafficChart" and "unreadable" in style[0].detail
     assert contrast("rgb(0, 0, 0)", "rgb(255, 255, 255)") == 21.0
+
+
+def _linked_css_app(web: Path) -> Path:
+    """An ASP.NET-style web root: stylesheets in Css/, the AngularJS code in App/Angular1, templates that link
+    the stylesheets themselves (with inconsistent case) and a directive that builds the links in a string."""
+    files = {
+        "package.json": "{}",
+        "Css/bootstrap.min.css": ".btn{color:red}",
+        "Css/bootstrapcustom.css": ".panel{background:url(../Images/bg.png)} .x{background:url('../Images/gone.png')}",
+        "Images/bg.png": "png",
+        "App/Angular1/app.js": """
+angular.module('cbis', [])
+  .component('addressSearch', { templateUrl: 'App/Angular1/Search/address-search.html' })
+  .component('offenderSearch', { templateUrl: 'App/Angular1/Search/offender-search.html' })
+  .directive('ng2Css', function () {
+    return { restrict: 'E', link: function (s, el) {
+      el.append('<link href="../Css/bootstrap.min.css" rel="stylesheet" /><link href="../Css/bootstrapcustom.css" rel="stylesheet" />');
+      el.append('<link rel="stylesheet" href="./styles/missing.css">');
+    } };
+  });
+""",
+        "App/Angular1/Search/address-search.html": '<link href="../Css/bootstrapcustom.css" rel="stylesheet" />\n<div class="panel">a</div>\n',
+        "App/Angular1/Search/offender-search.html": '<link href="../css/BootstrapCustom.css" rel="stylesheet" />\n<div>o</div>\n'
+                                                    '<link rel="stylesheet" href="https://cdn.example/x.css">\n',
+    }
+    for rel, text in files.items():
+        p = web / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    return web / "App" / "Angular1"
+
+
+def test_stylesheets_linked_from_templates_become_global(tmp_path):
+    from ng_migrator.legacy_assets import copy_linked_stylesheets, find_legacy_root, linked_stylesheets
+
+    src = _linked_css_app(tmp_path / "web")
+    m = analyze(src)
+    root = find_legacy_root(src)
+    assert root == tmp_path / "web"
+    files, missing = linked_stylesheets(m, src, root)
+    # one file despite ../Css vs ../css/BootstrapCustom; the directive's order puts bootstrap first
+    assert [f.name.lower() for f in files] == ["bootstrap.min.css", "bootstrapcustom.css"]
+    assert missing == ["./styles/missing.css"]  # the CDN link is not local
+    target = tmp_path / "ng"
+    paths, notes = copy_linked_stylesheets(target, files, root)
+    assert [p.lower() for p in paths] == ["src/legacy-theme/linked/css/bootstrap.min.css",
+                                          "src/legacy-theme/linked/css/bootstrapcustom.css"]
+    custom = (target / paths[1]).read_text()
+    assert "url(/Images/bg.png)" in custom and (target / "public" / "Images" / "bg.png").exists()
+    assert "url('/Images/gone.png')" in custom and "../Images/gone.png" in notes[0]
+
+
+def test_strip_linked_stylesheets():
+    from ng_migrator.legacy_assets import strip_linked_stylesheets
+
+    html = ('<link href="../Css/bootstrapcustom.css" rel="stylesheet" />\n<div>x</div>\n'
+            '<link rel="stylesheet" href="https://cdn.example/x.css"><link rel="stylesheet" href="./own.css">'
+            '<link rel="icon" href="../fav.ico">')
+    out, dropped, broken = strip_linked_stylesheets(html, ["src/legacy-theme/linked/Css/BootstrapCustom.css"],
+                                                    lambda href: False)
+    assert out.startswith("<div>x</div>") and "cdn.example" in out and "fav.ico" in out
+    assert dropped == ["../Css/bootstrapcustom.css"] and broken == ["./own.css"]

@@ -680,3 +680,41 @@ async def test_tools_on_an_empty_target_say_start_migration(tmp_path):
                    await mcp_server.reopen_unit(t, "component:x", "why")):
         j = json.loads(answer)
         assert j["state"] == "not_started" and "start_migration" in j["next"]
+
+
+def test_submit_strips_legacy_stylesheet_links(tmp_path):
+    from ng_migrator.legacy_assets import LegacyAssets
+
+    m = analyze(_app(tmp_path / "src"))
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text("export const appConfig = {};\n")
+    LegacyAssets(linked_css=["src/legacy-theme/linked/Css/bootstrapcustom.css"]).save(target)
+    orch = Orchestrator.initialize(m, target, RULES)
+    assert "`bootstrapcustom.css`" in orch.render_migrate_prompt(m.units["component:userBadge"])
+
+    async def go():
+        for _ in range(20):
+            task = await orch.next_task()
+            if task.unit_id == "component:userBadge":
+                break
+            await orch.submit(task.unit_id, task.lease_token, _artifact(orch, task.unit_id))
+        u = m.units["component:userBadge"]
+        name = Path(u.target_ts_path).name.replace(".ts", "")
+
+        def art(html: str = "", ts_extra: str = "") -> MigratedArtifact:
+            return MigratedArtifact(
+                ts_file_path=u.target_ts_path, public_interface_summary="x", html_code=html,
+                ts_code=f"@Component({{templateUrl: './{name}.html'{ts_extra}}})\nexport class {u.class_name} {{}}\n")
+
+        with pytest.raises(ValueError, match="TS-992008"):
+            await orch.submit(task.unit_id, task.lease_token, art('<link rel="stylesheet" href="../Css/other.css"><b>x</b>'))
+        with pytest.raises(ValueError, match="styleUrl `../Css/bootstrapcustom.css` names no file"):
+            await orch.submit(task.unit_id, task.lease_token,
+                              art("<b>x</b>", ", styleUrls: ['../Css/bootstrapcustom.css']"))
+        res = await orch.submit(task.unit_id, task.lease_token,
+                                art('<link href="../css/BootstrapCustom.css" rel="stylesheet" />\n<b>x</b>\n'))
+        assert any("loaded globally" in n for n in res["notes"])
+        assert (target / u.target_ts_path.replace(".ts", ".html")).read_text() == "<b>x</b>\n"
+
+    asyncio.run(go())

@@ -6,7 +6,12 @@
    main.ts reaches).
 3. Vitest via @analogjs/vitest-angular.
 4. package-map.json: legacy library -> Angular 18 replacement, then `npm install`.
-5. Engine-owned files: app.config.ts with provideRouter / provideHttpClient.
+5. Engine-owned files: app.config.ts with provideRouter / provideHttpClient and the API base URL
+   interceptor.
+6. One environment file per environment (production, development, test, uat) with the backend's
+   ``apiBaseUrl``, angular.json build/serve configurations that swap them in, ``proxy.conf.json`` for
+   ``ng serve``, and a README section. Legacy code calls its API with relative URLs ('../api/x'); the
+   interceptor prefixes them with the environment's ``apiBaseUrl``, so no call site names a host.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -59,19 +65,126 @@ DEFAULT_PACKAGE_MAP: dict[str, dict] = {
 
 APP_CONFIG_TS = """\
 import { ApplicationConfig, provideZoneChangeDetection } from '@angular/core';
-import { provideHttpClient, withFetch } from '@angular/common/http';
+import { provideHttpClient, withFetch, withInterceptors } from '@angular/common/http';
 import { provideRouter, withComponentInputBinding } from '@angular/router';
 
 import { routes } from './app.routes';
+import { apiBaseUrlInterceptor } from './core/api-base-url.interceptor';
 
 export const appConfig: ApplicationConfig = {
   providers: [
     provideZoneChangeDetection({ eventCoalescing: true }),
     provideRouter(routes, withComponentInputBinding()),
-    provideHttpClient(withFetch()),
+    provideHttpClient(withFetch(), withInterceptors([apiBaseUrlInterceptor])),
   ],
 };
 """
+
+# --- Environments ----------------------------------------------------------------------------------- #
+# (name, file, production). environment.ts is the default (production) build; the others replace it.
+ENVIRONMENTS = (
+    ("production", "environment.ts", True),
+    ("development", "environment.development.ts", False),
+    ("test", "environment.test.ts", True),
+    ("uat", "environment.uat.ts", True),
+)
+ENV_DIR = "src/environments"
+INTERCEPTOR_TS_PATH = "src/app/core/api-base-url.interceptor.ts"
+INTERCEPTOR_NAME = "apiBaseUrlInterceptor"
+PROXY_CONF = "proxy.conf.json"
+DEFAULT_PROXY_TARGET = "http://localhost:5000"
+
+
+def environment_ts(name: str, production: bool) -> str:
+    how = ("`ng serve` / `ng build --configuration development`; '' sends API calls to the dev server, "
+           f"which forwards /api to the backend in {PROXY_CONF}") if name == "development" else (
+           "`ng build`" if name == "production" else f"`ng build --configuration {name}`")
+    return f"""\
+// The {name} environment: used by {how}.
+// apiBaseUrl: the backend API's origin, without a trailing slash, e.g. 'https://api.{name}.example'.
+//   '' keeps API calls on the app's own host (the API is served by the same site, or a reverse proxy
+//   routes /api to it). A different host must allow this app's origin in its CORS policy.
+// withCredentials: send cookies / Windows authentication with API calls (needed for a cross-origin API that
+//   uses them; the backend must then allow credentials for this origin).
+export const environment = {{
+  name: '{name}',
+  production: {str(production).lower()},
+  apiBaseUrl: '',
+  withCredentials: false,
+}};
+"""
+
+
+INTERCEPTOR_TS = """\
+import { HttpInterceptorFn } from '@angular/common/http';
+
+import { environment } from '../../environments/environment';
+
+/** API calls keep the legacy app's relative URLs ('../api/x', '/api/x', 'api/x'). */
+const API_PATH = /^(?:\\.{1,2}\\/)*\\/?(api\\/.*)$/i;
+
+/**
+ * Sends API calls to the current environment's backend (src/environments/, chosen by the build
+ * configuration). With apiBaseUrl '' the URL is left as it is: the API is on the app's own host.
+ */
+export const apiBaseUrlInterceptor: HttpInterceptorFn = (req, next) => {
+  const match = API_PATH.exec(req.url);
+  if (!match) {
+    return next(req);
+  }
+  const base = environment.apiBaseUrl.replace(/\\/+$/, '');
+  const url = base ? `${base}/${match[1]}` : req.url;
+  const withCredentials = environment.withCredentials || req.withCredentials;
+  return url === req.url && withCredentials === req.withCredentials ? next(req) : next(req.clone({ url, withCredentials }));
+};
+"""
+
+README_SECTION = """
+## Environments and backend API
+
+The app calls its backend with relative URLs (`/api/...`), as the legacy app did.
+`src/app/core/api-base-url.interceptor.ts` prefixes them with the `apiBaseUrl` of the current environment.
+
+| Environment | File | Build | Serve |
+|---|---|---|---|
+| development | `src/environments/environment.development.ts` | `npx ng build --configuration development` | `npx ng serve` |
+| test | `src/environments/environment.test.ts` | `npx ng build --configuration test` | `npx ng serve --configuration test` |
+| uat | `src/environments/environment.uat.ts` | `npx ng build --configuration uat` | `npx ng serve --configuration uat` |
+| production | `src/environments/environment.ts` | `npx ng build` | |
+
+- Set `apiBaseUrl` to the backend's origin (`https://api.example`, no trailing slash). Leave it `''` when the
+  built app is served by the same site as the API, or behind a reverse proxy that routes `/api` to it.
+- A backend on a different host must allow the app's origin in its CORS policy. Set `withCredentials: true`
+  if it relies on cookies or Windows authentication.
+- `ng serve` (development) forwards `/api` to the backend named in `proxy.conf.json`: change its `target`.
+- To add an environment, copy one of the files, then add a build configuration with `fileReplacements` and a
+  serve configuration for it in `angular.json`.
+"""
+
+
+def configure_environments(cfg: dict, project: str | None = None) -> dict:
+    """angular.json: a build configuration per environment that swaps in its environment file, matching serve
+    configurations, and the dev proxy. Existing settings are kept."""
+    base = f"{ENV_DIR}/environment.ts"
+    for name, proj in (cfg.get("projects") or {}).items():
+        if project and name != project:
+            continue
+        arch = proj.setdefault("architect", {})
+        build = arch.setdefault("build", {})
+        confs = build.setdefault("configurations", {})
+        prod = confs.get("production", {})
+        for env, file, _production in ENVIRONMENTS:
+            if env == "production":
+                continue
+            conf = confs.setdefault(env, json.loads(json.dumps(prod)) if env != "development" else {})
+            repl = [r for r in conf.get("fileReplacements", []) if r.get("replace") != base]
+            conf["fileReplacements"] = repl + [{"replace": base, "with": f"{ENV_DIR}/{file}"}]
+        serve = arch.setdefault("serve", {})
+        sconfs = serve.setdefault("configurations", {})
+        for env, _file, _production in ENVIRONMENTS:
+            sconfs.setdefault(env, {})["buildTarget"] = f"{name}:build:{env}"
+        sconfs["development"].setdefault("proxyConfig", PROXY_CONF)
+    return cfg
 
 
 # Top-level folders of the legacy source served as static files (copied to public/ unchanged).
@@ -254,14 +367,44 @@ class Scaffolder:
     def write_engine_files(self) -> None:
         if self.dry_run:
             self.report.commands.append("write src/app/app.config.ts (provideRouter + provideHttpClient)")
+            self.report.commands.append(f"write {ENV_DIR}/environment*.ts, {INTERCEPTOR_TS_PATH}, {PROXY_CONF}; "
+                                        "angular.json build/serve configurations per environment")
             return
         config = self.target / "src" / "app" / "app.config.ts"
         if (self.target / ".ng-migrator" / "state.json").exists() and config.exists():
             # Resuming: the app root unit may have added providers to it since the first run.
             self.report.skipped.append("app.config.ts (kept: resuming an existing run)")
+            if INTERCEPTOR_NAME not in config.read_text(encoding="utf-8"):
+                self.report.warnings.append(
+                    f"app.config.ts does not register {INTERCEPTOR_NAME} (the run predates it): add "
+                    f"withInterceptors([{INTERCEPTOR_NAME}]) to provideHttpClient so the environment's apiBaseUrl applies")
         else:
             config.write_text(APP_CONFIG_TS, encoding="utf-8")
+        self.write_environments()
         (self.target / ".ng-migrator").mkdir(exist_ok=True)
+
+    def write_environments(self) -> None:
+        """Per-environment files, the interceptor and the dev proxy. Files that exist are kept: people set their
+        backend URLs in them."""
+        files = {f"{ENV_DIR}/{file}": environment_ts(env, prod) for env, file, prod in ENVIRONMENTS}
+        files[INTERCEPTOR_TS_PATH] = INTERCEPTOR_TS
+        target = os.environ.get("NG_MIGRATOR_API_BACKEND", "").strip() or DEFAULT_PROXY_TARGET
+        files[PROXY_CONF] = json.dumps({"/api": {"target": target, "secure": False, "changeOrigin": True,
+                                                 "logLevel": "info"}}, indent=2) + "\n"
+        for rel, text in files.items():
+            path = self.target / rel
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+        ng = self.target / "angular.json"
+        if ng.exists():
+            write_json(ng, configure_environments(read_jsonc(ng)))
+        readme = self.target / "README.md"
+        text = readme.read_text(encoding="utf-8") if readme.exists() else ""
+        if "## Environments and backend API" not in text:
+            readme.write_text(text.rstrip() + "\n" + README_SECTION, encoding="utf-8")
+        self.report.commands.append(f"write {ENV_DIR}/ (" + ", ".join(e for e, _f, _p in ENVIRONMENTS)
+                                    + f"), {INTERCEPTOR_TS_PATH}, {PROXY_CONF} (target {target})")
 
     def copy_static_assets(self, manifest: MigrationManifest) -> None:
         """Copy the legacy app's static asset folders (images, fonts, ...) into public/, keeping their URLs:

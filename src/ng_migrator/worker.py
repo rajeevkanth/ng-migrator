@@ -56,14 +56,20 @@ from .models import (
     WorkTask,
 )
 from .rulebook import load_rulebook
-from .scaffolder import library_guidance
+from .scaffolder import ENV_DIR, INTERCEPTOR_NAME, INTERCEPTOR_TS_PATH, library_guidance
 
 STATE_DIR = ".ng-migrator"
 LEASE_TTL_S = 45 * 60
 ENGINE_OWNED_FILES = {"src/app/app.config.ts"}  # only the app root / routing units may replace these
+API_URL_GUIDE = (
+    "Keep the legacy API URLs exactly as written (relative, e.g. '../api/Orders/Get'). Never hard-code a host "
+    "and never read `environment` for API URLs: the engine's apiBaseUrlInterceptor (src/app/core/"
+    "api-base-url.interceptor.ts) prefixes them with the apiBaseUrl of the build's environment "
+    "(src/environments/)."
+)
 
 BUILTIN_GUIDE = {
-    "$http": "inject(HttpClient) returning Observables (rulebook A-005)",
+    "$http": "inject(HttpClient) returning Observables (rulebook A-005). " + API_URL_GUIDE,
     "$q": "native Promise / RxJS; no deferreds (A-006)",
     "$timeout": "setTimeout or RxJS timer() cleaned up with DestroyRef / takeUntilDestroyed",
     "$interval": "RxJS interval() with takeUntilDestroyed",
@@ -122,7 +128,8 @@ PORTED_GUIDE = (
     "Angular 18 strict TypeScript: add parameter and property types (noImplicitAny, strictPropertyInitialization), "
     "replace APIs removed since the old version (`toPromise()` -> `firstValueFrom`, `@angular/http` -> HttpClient), "
     "keep `@Injectable({ providedIn: 'root' })`. Its relative imports are other files of the old Angular app, "
-    "already placed at the same relative paths (see Dependency interfaces): keep those import paths."
+    "already placed at the same relative paths (see Dependency interfaces): keep those import paths. "
+    + API_URL_GUIDE
 )
 MAX_SUMMARY_CHARS = 6000
 
@@ -776,6 +783,9 @@ class Orchestrator:
                 "## Current app.config.ts",
                 f"```ts\n{self._read('src/app/app.config.ts')}\n```",
             ]
+            if INTERCEPTOR_NAME in self._read("src/app/app.config.ts"):
+                parts.append(f"If you replace app.config.ts, keep `withInterceptors([{INTERCEPTOR_NAME}])` and its "
+                             "import: it sends API calls to the backend of the build's environment.")
         look = scripts_guidance(self.target)
         if look and unit.kind not in (UnitKind.ROUTING, UnitKind.EVENT_BUS) and unit.kind.value not in ("constant", "value"):
             parts += ["## Global styles and scripts", look]
@@ -962,6 +972,14 @@ class Orchestrator:
             raise ValueError(f"{path} is the engine-migrated legacy theme; style the component in its own scss")
         if path in ENGINE_OWNED_FILES and unit.kind not in (UnitKind.APP_ROOT, UnitKind.ROUTING):
             raise ValueError(f"{path} is engine-owned; only the app root unit may replace it")
+        if path.startswith(ENV_DIR + "/") or path == INTERCEPTOR_TS_PATH:
+            raise ValueError(f"{path} is engine-owned (per-environment API configuration); import it instead")
+        if (path == "src/app/app.config.ts" and INTERCEPTOR_NAME in self._read(path)
+                and INTERCEPTOR_NAME not in f.content):
+            raise ValueError(
+                f"src/app/app.config.ts must keep `provideHttpClient(withFetch(), withInterceptors([{INTERCEPTOR_NAME}]))` "
+                f"and its import from './core/api-base-url.interceptor': it points API calls at each environment's "
+                "backend. Add your providers next to it.")
         if path in {u.target_ts_path for u in self.manifest.units.values() if u.id != unit.id}:
             raise ValueError(f"{path} is the planned file of another unit")
         return path

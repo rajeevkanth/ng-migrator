@@ -718,3 +718,30 @@ def test_submit_strips_legacy_stylesheet_links(tmp_path):
         assert (target / u.target_ts_path.replace(".ts", ".html")).read_text() == "<b>x</b>\n"
 
     asyncio.run(go())
+
+
+def test_app_root_must_keep_the_api_interceptor(tmp_path):
+    from ng_migrator.models import GeneratedFile
+    from ng_migrator.scaffolder import APP_CONFIG_TS
+
+    m = analyze(_app(tmp_path / "src"))
+    target = tmp_path / "ng"
+    (target / "src" / "app").mkdir(parents=True)
+    (target / "src" / "app" / "app.config.ts").write_text(APP_CONFIG_TS)
+    orch = Orchestrator.initialize(m, target, RULES, runtime_check=False, parity_check=False)
+    root = m.units["app_root:AppComponent"]
+    assert "keep `withInterceptors([apiBaseUrlInterceptor])`" in orch.render_migrate_prompt(root)
+    sample = analyze(Path(__file__).parent / "fixtures" / "sample_app")
+    other = tmp_path / "ng2"
+    (other / "src" / "app").mkdir(parents=True)
+    (other / "src" / "app" / "app.config.ts").write_text(APP_CONFIG_TS)
+    http_prompt = Orchestrator.initialize(sample, other, RULES).render_migrate_prompt(sample.units["service:UserService"])
+    assert "never read `environment` for API URLs" in http_prompt  # the $http guidance
+    owners = orch._owners()
+    dropped = GeneratedFile(path="src/app/app.config.ts", content="export const appConfig = { providers: [] };\n")
+    with pytest.raises(ValueError, match="must keep"):
+        orch._validate_extra(root, dropped, owners)
+    kept = GeneratedFile(path="src/app/app.config.ts", content=APP_CONFIG_TS.replace("];", "  provideX(),\n  ];"))
+    assert orch._validate_extra(root, kept, owners) == "src/app/app.config.ts"
+    with pytest.raises(ValueError, match="engine-owned"):
+        orch._validate_extra(root, GeneratedFile(path="src/environments/environment.ts", content="x"), owners)

@@ -319,3 +319,54 @@ async def test_submit_writes_empty_stylesheet_and_requires_template(orch):
     scss = unit.target_ts_path[: -len(".ts")] + ".scss"
     assert scss in res["written"] and any("empty stylesheet" in n for n in res["notes"])
     assert (orch.target / scss).read_text().startswith("/*")
+
+
+NG_NEW_ANGULAR_JSON = {
+    "projects": {"demo": {"architect": {
+        "build": {"options": {"styles": ["src/styles.scss"]}, "configurations": {
+            "production": {"budgets": [{"type": "initial", "maximumError": "1mb"}], "outputHashing": "all"},
+            "development": {"optimization": False}}, "defaultConfiguration": "production"},
+        "serve": {"configurations": {"production": {"buildTarget": "demo:build:production"},
+                                     "development": {"buildTarget": "demo:build:development"}},
+                  "defaultConfiguration": "development"}}}}}
+
+
+def test_scaffold_writes_an_environment_per_build_configuration(tmp_path, monkeypatch):
+    import json as _json
+    from ng_migrator.scaffolder import APP_CONFIG_TS, Scaffolder
+
+    monkeypatch.setenv("NG_MIGRATOR_API_BACKEND", "https://legacy.example:8443")
+    (tmp_path / "src" / "app").mkdir(parents=True)
+    (tmp_path / "angular.json").write_text(_json.dumps(NG_NEW_ANGULAR_JSON))
+    (tmp_path / "README.md").write_text("# Demo\n")
+    Scaffolder(tmp_path, log=lambda _m: None).write_engine_files()
+
+    envs = sorted(p.name for p in (tmp_path / "src" / "environments").iterdir())
+    assert envs == ["environment.development.ts", "environment.test.ts", "environment.ts", "environment.uat.ts"]
+    assert "name: 'uat'" in (tmp_path / "src/environments/environment.uat.ts").read_text()
+    assert "apiBaseUrlInterceptor" in APP_CONFIG_TS and "withInterceptors([apiBaseUrlInterceptor])" in (
+        tmp_path / "src/app/app.config.ts").read_text()
+    assert "export const apiBaseUrlInterceptor" in (tmp_path / "src/app/core/api-base-url.interceptor.ts").read_text()
+    assert _json.loads((tmp_path / "proxy.conf.json").read_text())["/api"]["target"] == "https://legacy.example:8443"
+
+    arch = _json.loads((tmp_path / "angular.json").read_text())["projects"]["demo"]["architect"]
+    confs = arch["build"]["configurations"]
+    swap = lambda env: confs[env]["fileReplacements"][-1]  # noqa: E731
+    assert swap("development") == {"replace": "src/environments/environment.ts",
+                                   "with": "src/environments/environment.development.ts"}
+    assert swap("uat")["with"] == "src/environments/environment.uat.ts"
+    assert confs["test"]["outputHashing"] == "all" and confs["development"]["optimization"] is False
+    assert "fileReplacements" not in confs["production"]
+    serve = arch["serve"]["configurations"]
+    assert serve["uat"] == {"buildTarget": "demo:build:uat"}
+    assert serve["development"]["proxyConfig"] == "proxy.conf.json"
+    assert "## Environments and backend API" in (tmp_path / "README.md").read_text()
+
+    # A second run keeps the URLs people set and does not duplicate anything.
+    env = tmp_path / "src/environments/environment.test.ts"
+    env.write_text(env.read_text().replace("apiBaseUrl: ''", "apiBaseUrl: 'https://api.test.example'"))
+    Scaffolder(tmp_path, log=lambda _m: None).write_environments()
+    assert "https://api.test.example" in env.read_text()
+    again = _json.loads((tmp_path / "angular.json").read_text())["projects"]["demo"]["architect"]
+    assert len(again["build"]["configurations"]["uat"]["fileReplacements"]) == 1
+    assert (tmp_path / "README.md").read_text().count("## Environments and backend API") == 1
